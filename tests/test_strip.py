@@ -291,6 +291,8 @@ def test_known_results_are_seeded_once(tmp_path, sib_config):
     ]
     assert scheduler.exact_decided()[175].outcome == "dead"
     assert scheduler.exact_decided()[176].outcome == "forever"
+    assert scheduler.exact_decided()[184].outcome == "forever"
+    assert 184 in scheduler.dead_widths()
     html = page.render_exact(Database(config.db_path), 3600.0)
     assert "fills forever)*" in html and "* width 176: rows 219 and 229" in html
 
