@@ -37,7 +37,8 @@ def publish(
     platform: str = "windows",
 ) -> dict:
     folder.mkdir(parents=True, exist_ok=True)
-    name = f"fe70-{version}-{platform}.exe"
+    suffix = {"windows": ".exe", "macos": ".zip", "linux": ""}[platform]
+    name = f"fe70-{version}-{platform}{suffix}"
     (folder / name).write_bytes(payload)
     digest = hashlib.sha256(payload).hexdigest()
     signature = key.sign(
@@ -135,6 +136,27 @@ def test_tampered_file_is_discarded(
         updater.download(updater.check())
     assert installed.read_bytes() == b"old version"
     assert not list(installed.parent.glob("*.download"))
+
+
+def test_macos_gets_a_notice_instead_of_self_replacing(
+    sib_config, make_live_server, tmp_path, release_key, installed
+):
+    """An .app bundle cannot swap itself while it runs; the app links to the zip instead."""
+    publish(tmp_path / "downloads", release_key, b"new app", platform="macos")
+    server = make_live_server(sib_config, download_dir=tmp_path / "downloads")
+    updater = Updater(
+        server.url,
+        public_bytes(release_key),
+        installed,
+        current_version="0.1.0",
+        platform="macos",
+    )
+    release = updater.check()
+    assert release is not None and release.filename.endswith("-macos.zip")
+    assert not updater.can_self_replace
+    assert updater.download_url(release).endswith(release.filename)
+    with pytest.raises(UpdateError):
+        updater.install(tmp_path / "whatever")
 
 
 def test_same_or_older_versions_are_ignored(

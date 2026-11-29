@@ -58,7 +58,10 @@ def app_dir() -> Path:
         path = Path.home() / ".fe70"
         legacy = Path.home() / ".tiling-volunteer"  # the folder used by version 0.2
         if legacy.is_dir() and not path.exists():
-            legacy.rename(path)
+            try:
+                legacy.rename(path)
+            except OSError:
+                pass  # read-only home or a race with another instance: use the new folder anyway
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -142,9 +145,15 @@ class Settings:
             raise ValueError(
                 "exact decisions run one at a time (each can take all the RAM it is allowed); set Parallel searches to 1"
             )
-        folder = self.exact_folder.strip()
+        folder = (
+            str(Path(self.exact_folder.strip()).expanduser())
+            if self.exact_folder.strip()
+            else ""
+        )
         if folder and not Path(folder).is_absolute():
-            raise ValueError("the exact folder must be a full path, like D:\fe70-exact")
+            raise ValueError(
+                f"the exact folder must be a full path, like {Path.home() / 'fe70-exact'}"
+            )
         return replace(
             self,
             name=validate_name(self.name),
@@ -304,7 +313,11 @@ class SettingsStore:
     def load(self) -> Form:
         if not self.path.exists():
             return Form()
-        return form_from_saved(json.loads(self.path.read_text(encoding="utf-8")))
+        try:
+            return form_from_saved(json.loads(self.path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError, AttributeError):
+            # a damaged settings file must not keep the window from opening
+            return Form()
 
     def save(self, form: Form) -> None:
         data = asdict(form)
@@ -326,7 +339,11 @@ class PendingResults:
         with self.lock:
             if not self.path.exists():
                 return []
-            return json.loads(self.path.read_text(encoding="utf-8"))
+            try:
+                items = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                return []  # never wedge the sender on a damaged file
+            return items if isinstance(items, list) else []
 
     def add(self, submission: dict) -> None:
         with self.lock:

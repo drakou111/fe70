@@ -27,10 +27,19 @@ def possible_memory_mb() -> int:
 
 
 def process_memory_mb(process: psutil.Process) -> int | None:
-    """Private (committed) memory on Windows, resident memory elsewhere; None when the reading is
-    impossible (seen on a volunteer's Windows machine: 117449263 MB)."""
-    info = process.memory_info()
+    """Private (committed) memory on Windows, unique set size on macOS (rss misses compressed pages),
+    resident memory elsewhere; None when the reading is impossible (seen on a volunteer's Windows
+    machine: 117449263 MB)."""
     limit = possible_memory_mb()
+    full_info = getattr(process, "memory_full_info", None)
+    if sys.platform == "darwin" and full_info is not None:
+        try:
+            used = getattr(full_info(), "uss", 0)
+            if used and used // MB <= limit:
+                return int(used // MB)
+        except psutil.Error:
+            pass
+    info = process.memory_info()
     for used in (getattr(info, "private", 0), info.rss):
         if used and used // MB <= limit:
             return int(used // MB)

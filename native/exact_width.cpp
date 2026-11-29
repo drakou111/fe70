@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <cerrno>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
@@ -39,6 +40,11 @@
 #include <tuple>
 #include <unordered_map>
 #include <vector>
+
+#ifndef _WIN32
+#include <signal.h>
+#include <sys/types.h>
+#endif
 
 #ifdef _WIN32
 #define FSEEK _fseeki64
@@ -2400,11 +2406,13 @@ struct Options {
     int threads = 1;
     size_t smallRows = SMALL_ROW_STATES;
     bool progress = false;
+    int parentPid = 0;  // > 0: exit when this process is gone (the app was closed or crashed)
 };
 
 const char* USAGE =
     "usage: exact_width --width W --cells \"x,y x,y ...\" --scratch FILE [--checkpoint FILE] [--start-row R]\n"
     "                   [--dump DIR] [--lookahead K] [--threads N] [--small-rows N] [--progress]\n"
+    "                   [--parent-pid PID]\n"
     "Decides exactly whether the piece's width-W half-strip dies, tiles a rectangle or fills forever.\n"
     "With --checkpoint, resumes from FILE if it exists and rewrites it after every row. The scratch file\n"
     "holds one raw row. --dump writes every row's minimal automaton to DIR/row<r>.dfa. --lookahead K keeps only\n"
@@ -2457,6 +2465,7 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--dump") o.dumpDir = v;
         else if (a == "--lookahead") o.lookahead = parseInt(v, "--lookahead");
         else if (a == "--threads") o.threads = parseInt(v, "--threads");
+        else if (a == "--parent-pid") o.parentPid = parseInt(v, "--parent-pid");
         else if (a == "--small-rows") {
             const int n = parseInt(v, "--small-rows");
             if (n < 0) fail("--small-rows must be 0 or more");
@@ -2470,6 +2479,26 @@ Options parseOptions(int argc, char** argv) {
     if (o.threads < 1 || o.threads > MAX_THREADS) fail("--threads must be between 1 and " + std::to_string(MAX_THREADS));
     if (o.cells.empty() || o.scratch.empty()) fail(std::string("--width, --cells and --scratch are required\n") + USAGE);
     return o;
+}
+
+// A volunteer's app may be force-quit or crash; without this the exact search would keep running (and
+// holding tens of GB of scratch space) after its parent is gone. The app passes its own PID.
+void watchParent(int parentPid) {
+    if (parentPid <= 0) return;
+    std::thread([parentPid] {
+        while (true) {
+            std::this_thread::sleep_for(std::chrono::seconds(2));
+#ifdef _WIN32
+            HANDLE parent = OpenProcess(SYNCHRONIZE, FALSE, (DWORD)parentPid);
+            if (parent == nullptr) std::_Exit(1);
+            const DWORD state = WaitForSingleObject(parent, 0);
+            CloseHandle(parent);
+            if (state == WAIT_OBJECT_0) std::_Exit(1);
+#else
+            if (kill((pid_t)parentPid, 0) != 0 && errno == ESRCH) std::_Exit(1);
+#endif
+        }
+    }).detach();
 }
 
 std::string pieceKeyOf(const std::vector<Orientation>& oris) {
@@ -2513,6 +2542,7 @@ struct Finished { int code; };
 
 int run(int argc, char** argv) {
     Options opt = parseOptions(argc, argv);
+    watchParent(opt.parentPid);
     auto oris = orientationsOf(opt.cells);
     const int W = opt.width;
     Workers workers(opt.threads);

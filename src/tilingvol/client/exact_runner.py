@@ -178,6 +178,10 @@ class ExactProcess:
             "--threads",
             str(threads),
             "--progress",
+            # the program exits by itself if the app is force-quit or crashes, instead of holding its
+            # scratch row and RAM forever
+            "--parent-pid",
+            str(os.getpid()),
         ]
         if keep_checkpoint:
             command += ["--checkpoint", str(files.checkpoint)]

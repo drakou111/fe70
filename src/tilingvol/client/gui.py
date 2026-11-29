@@ -276,6 +276,10 @@ class App:
                 target=self._update_loop, name="updates", daemon=True
             ).start()
         self.root.protocol("WM_DELETE_WINDOW", self.close)
+        if sys.platform == "darwin":
+            # Cmd+Q and the Dock's Quit call Tk's ::tk::mac::Quit, which by default exits without
+            # handing the current sizes back
+            self.root.createcommand("::tk::mac::Quit", self.close)
         self.root.after(PUMP_MS, self._pump)
 
     def _build(self, form: Form) -> None:
@@ -556,6 +560,8 @@ class App:
 
     # buttons
     def start_clicked(self) -> None:
+        if self._closing.is_set():
+            return  # the autostart timer may fire while the window is closing
         self.error_var.set("")
         form = self.form_values()
         try:
@@ -607,6 +613,8 @@ class App:
             self.slots.append(controller)
 
     def close(self) -> None:
+        if self._closing.is_set():
+            return  # a second Cmd+Q or window close while the searches are stopping
         self._closing.set()
         self.summary_var.set("Closing, handing the current sizes back...")
         self.root.update_idletasks()
@@ -616,8 +624,13 @@ class App:
         ]
         for thread in stoppers:
             thread.start()
+        # keep the window responsive while the searches hand their sizes back (macOS would otherwise
+        # show the spinning beachball); the total wait is capped, not per search
+        deadline = time.monotonic() + SHUTDOWN_TIMEOUT_S + 5
         for thread in stoppers:
-            thread.join(SHUTDOWN_TIMEOUT_S + 5)
+            while thread.is_alive() and time.monotonic() < deadline:
+                self.root.update()
+                thread.join(0.05)
         self.root.destroy()
 
     def restart_clicked(self) -> None:
@@ -672,31 +685,36 @@ class App:
 
     # events
     def _pump(self) -> None:
-        status_changed = False
-        while True:
-            try:
-                slot, event = self.events.get_nowait()
-            except queue.Empty:
-                break
-            if event.kind == "status":
-                if slot < len(self.slots):
-                    self.slot_status[slot] = event.status
-                    status_changed = True
-            elif event.kind == "update":
-                self._show_update(event.message)
-            elif event.kind == "picture" and event.picture:
-                threading.Thread(
-                    target=self._save_picture,
-                    args=(event.picture, event.hunt, event.strip),
-                    daemon=True,
-                ).start()
-            elif event.kind == "picture_ready":
-                self._show_picture(Path(event.message))
-            else:
-                self._append_log(event.message)
-        if status_changed:
-            self._show_status()
-        self.root.after(PUMP_MS, self._pump)
+        try:
+            status_changed = False
+            while True:
+                try:
+                    slot, event = self.events.get_nowait()
+                except queue.Empty:
+                    break
+                if event.kind == "status":
+                    if slot < len(self.slots):
+                        self.slot_status[slot] = event.status
+                        status_changed = True
+                elif event.kind == "update":
+                    self._show_update(event.message)
+                elif event.kind == "picture" and event.picture:
+                    threading.Thread(
+                        target=self._save_picture,
+                        args=(event.picture, event.hunt, event.strip),
+                        daemon=True,
+                    ).start()
+                elif event.kind == "picture_ready":
+                    self._show_picture(Path(event.message))
+                else:
+                    self._append_log(event.message)
+            if status_changed:
+                self._show_status()
+        except Exception:
+            log.exception("the window could not process its events")
+        finally:
+            if not self._closing.is_set():
+                self.root.after(PUMP_MS, self._pump)
 
     def pictures_dir(self) -> Path:
         folder = self.directory / "pictures"
@@ -731,7 +749,12 @@ class App:
         self.events.put((APP_EVENT, Event("picture_ready", str(path))))
 
     def _show_picture(self, path: Path) -> None:
-        image = tk.PhotoImage(file=str(path))
+        try:
+            image = tk.PhotoImage(file=str(path))
+        except tk.TclError as error:
+            log.exception("could not show the picture %s", path.name)
+            self._append_log(f"Could not show the picture {path.name}: {error}")
+            return
         factor = max(1, -(-max(image.width(), image.height()) // PICTURE_MAX_PX))
         self._picture_image = image.subsample(factor) if factor > 1 else image
         self.picture_label.configure(image=self._picture_image)
@@ -762,7 +785,7 @@ class App:
             os.startfile(folder)
         else:
             subprocess.Popen(
-                ["open" if sys.platform == "darwin" else "xdg-open", folder]
+                ["open" if sys.platform == "darwin" else "xdg-open", "--", folder]
             )
 
     def _show_update(self, message: str) -> None:
@@ -871,7 +894,8 @@ def main() -> None:
     root = tk.Tk()
     try:
         app = App(root)
-    except RuntimeError as error:
+    except Exception as error:
+        log.exception("the window could not start")
         root.withdraw()
         from tkinter import messagebox
 

@@ -2,8 +2,9 @@
 
 Reads TILINGVOL_SUBMIT_KEY (hex, the same value as on the server) and TILINGVOL_SERVER_URL from the
 environment or from .env, writes them into the git-ignored module src/tilingvol/client/_k.py with the key
-lightly scrambled, compiles the exact width program (native/exact_width.cpp, needs g++) into build/native,
-then builds dist/fe70(.exe) with that program inside. Run: uv run python scripts/build_client.py"""
+lightly scrambled, compiles the exact width program (native/exact_width.cpp, needs a C++20 compiler) into
+build/bundle, then builds dist/fe70.exe on Windows, dist/fe70.app on macOS (ad-hoc signed) or dist/fe70 on
+Linux with that program inside. Run: uv run python scripts/build_client.py"""
 
 import ast
 import os
@@ -14,9 +15,11 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
 GENERATED = ROOT / "src" / "tilingvol" / "client" / "_k.py"
 ENTRY = ROOT / "scripts" / "entry.py"
 APP_NAME = "fe70"
+OSX_BUNDLE_ID = "org.fe70.fe70"
 SCRAMBLE_STEP = 73
 EXACT_SOURCE = ROOT / "native" / "exact_width.cpp"
 # its own folder: a development copy in build/native may be running (Windows cannot overwrite it then)
@@ -26,11 +29,14 @@ EXACT_BINARY = (
     / "bundle"
     / ("exact_width.exe" if sys.platform == "win32" else "exact_width")
 )
-# MinGW's runtime DLLs would otherwise have to ship next to the program; macOS always has its C++ runtime
+# MinGW's runtime DLLs would otherwise have to ship next to the program; macOS always has its C++ runtime, but
+# without a deployment target the program would only start on the build machine's macOS or newer (PyInstaller's
+# own target is 11.0)
+MACOS_MIN_VERSION = "11.0"
 if sys.platform == "win32":
     STATIC_FLAGS = ["-static"]
 elif sys.platform == "darwin":
-    STATIC_FLAGS = []
+    STATIC_FLAGS = [f"-mmacosx-version-min={MACOS_MIN_VERSION}"]
 else:
     STATIC_FLAGS = ["-static-libstdc++", "-static-libgcc"]
 RUNTIME_DLLS = ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "concrt140.dll")
@@ -89,14 +95,25 @@ def main() -> None:
         build()
     finally:
         GENERATED.unlink()  # keep the key out of the source tree; dev runs use the environment
-    print(f"built {ROOT / 'dist' / APP_NAME}")
+    print(f"built {built_path()}")
 
 
 def build_exact_binary() -> None:
-    compiler = shutil.which("g++")
+    # on macOS prefer Apple clang: a Homebrew/MacPorts g++ links its own libstdc++, which volunteers'
+    # Macs do not have
+    names = (
+        ("clang++", "c++", "g++")
+        if sys.platform == "darwin"
+        else ("g++", "clang++", "c++")
+    )
+    compiler = next(
+        (path for name in names if (path := shutil.which(name))),
+        None,
+    )
     if compiler is None:
         raise SystemExit(
-            "g++ is needed to build the exact width program (MinGW-w64 on Windows)"
+            "a C++20 compiler is needed to build the exact width program "
+            "(MinGW-w64 on Windows, the Xcode command line tools on macOS)"
         )
     EXACT_BINARY.parent.mkdir(parents=True, exist_ok=True)
     subprocess.run(
@@ -120,7 +137,8 @@ def build() -> None:
         "PyInstaller",
         "--noconfirm",
         "--clean",
-        "--onefile",
+        # a .app bundle cannot be one file; PyInstaller deprecates that combination on macOS
+        "--onedir" if sys.platform == "darwin" else "--onefile",
         "--windowed",
         "--name",
         APP_NAME,
@@ -137,12 +155,84 @@ def build() -> None:
         "--add-binary",
         f"{EXACT_BINARY}{os.pathsep}.",
     ]
+    if sys.platform == "darwin":
+        # UPX-compressed Mach-O binaries break code signing and are unreliable on arm64
+        command += ["--osx-bundle-identifier", OSX_BUNDLE_ID, "--noupx"]
     for module in EXCLUDES:
         command += ["--exclude-module", module]
     subprocess.run(
         command + [str(ENTRY)], cwd=ROOT, check=True, env=build_environment()
     )
     check_runtime_dlls()
+    sign_macos_app()
+    remove_macos_collect_folder()
+
+
+def built_path() -> Path:
+    """What PyInstaller produced: an .exe on Windows, an .app bundle on macOS, a bare file on Linux."""
+    if sys.platform == "win32":
+        return ROOT / "dist" / (APP_NAME + ".exe")
+    if sys.platform == "darwin":
+        return ROOT / "dist" / (APP_NAME + ".app")
+    return ROOT / "dist" / APP_NAME
+
+
+def sign_macos_app() -> None:
+    """Ad-hoc sign the bundle. Without any signature macOS refuses to launch an app whose files changed
+    after it was built; a real Developer ID and notarization are still needed to avoid Gatekeeper's
+    "unidentified developer" prompt when the app is downloaded from the internet."""
+    if sys.platform != "darwin":
+        return
+    app = built_path()
+    if not app.is_dir():
+        return
+    plist = app / "Contents" / "Info.plist"
+    plutil = shutil.which("plutil")
+    if plutil is not None and plist.exists():
+        from tilingvol import __version__
+
+        values = {
+            "CFBundleShortVersionString": __version__,
+            "CFBundleVersion": __version__,
+            "LSMinimumSystemVersion": MACOS_MIN_VERSION,
+            # the exact folder may be in Documents/Desktop/Downloads or on an external volume; without
+            # these macOS shows a generic prompt (or terminates the app) instead of asking for access
+            "NSDocumentsFolderUsageDescription": "fe70 keeps exact-width checkpoints in the folder you choose.",
+            "NSDesktopFolderUsageDescription": "fe70 keeps exact-width checkpoints in the folder you choose.",
+            "NSDownloadsFolderUsageDescription": "fe70 keeps exact-width checkpoints in the folder you choose.",
+            "NSRemovableVolumesUsageDescription": "fe70 keeps exact-width checkpoints in the folder you choose.",
+            "NSNetworkVolumesUsageDescription": "fe70 keeps exact-width checkpoints in the folder you choose.",
+            # a volunteer search should keep running at full speed when the window is hidden
+            "NSAppSleepDisabled": True,
+        }
+        for key, value in values.items():
+            kind = "bool" if isinstance(value, bool) else "string"
+            subprocess.run(
+                [
+                    plutil,
+                    "-replace",
+                    key,
+                    "-" + kind,
+                    str(value).lower() if kind == "bool" else value,
+                    str(plist),
+                ],
+                check=True,
+            )
+    codesign = shutil.which("codesign")
+    if codesign is None:
+        print("warning: codesign not found; the app is unsigned", file=sys.stderr)
+        return
+    subprocess.run(
+        [codesign, "--force", "--deep", "--sign", "-", str(app)],
+        check=True,
+    )
+
+
+def remove_macos_collect_folder() -> None:
+    """PyInstaller's onedir mode also leaves dist/fe70 next to the .app; the bundle is self-contained, and
+    keeping both doubles the artifact size."""
+    if sys.platform == "darwin":
+        shutil.rmtree(ROOT / "dist" / APP_NAME, ignore_errors=True)
 
 
 def build_environment() -> dict[str, str]:

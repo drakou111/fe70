@@ -63,11 +63,19 @@ def build_this_platform() -> None:
     built = ROOT / "dist" / (APP_NAME + (".exe" if platform == "windows" else ""))
     if platform == "macos":
         app = ROOT / "dist" / f"{APP_NAME}.app"
-        shutil.make_archive(
-            str(RELEASE_DIR / release_name(platform).removesuffix(".zip")),
-            "zip",
-            app.parent,
-            app.name,
+        # ditto keeps the bundle's symlinks and metadata; zipfile/shutil.make_archive follows them,
+        # which produces an app that cannot start ("No module named '_struct'")
+        subprocess.run(
+            [
+                "ditto",
+                "-c",
+                "-k",
+                "--sequesterRsrc",
+                "--keepParent",
+                str(app),
+                str(RELEASE_DIR / release_name(platform)),
+            ],
+            check=True,
         )
         return
     shutil.copy2(built, RELEASE_DIR / release_name(platform))
