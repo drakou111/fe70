@@ -220,7 +220,14 @@ def test_border_pictures_reach_the_window_and_the_site(live_server, controller):
 
     c, recorder = controller
     c.start(settings(live_server.url))
-    wait_for(lambda: live_server.db.recent_pictures(1), 120)
+
+    def saved_and_pictured() -> bool:
+        # the controller saves the filling on the server first and only then emits its picture
+        with recorder.lock:
+            pictured = any(e.kind == "picture" for e in recorder.events)
+        return pictured and bool(live_server.db.recent_pictures(1))
+
+    wait_for(saved_and_pictured, 120)
     c.stop()
     pictures = [e.picture for e in recorder.events if e.kind == "picture"]
     assert pictures and all(len(p) == 5 and p[0] == "sib" for p in pictures)

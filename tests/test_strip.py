@@ -305,7 +305,14 @@ def test_a_real_run_rules_out_widths_and_sends_pictures(
     server = make_live_server(strip_config)
     c, recorder = controller
     c.start(replace(settings(server.url), search="width"))
-    wait_for(lambda: server.db.strip_fills(), 120)
+
+    def filled_and_pictured() -> bool:
+        # the controller saves the filling on the server first and only then emits its picture
+        with recorder.lock:
+            pictured = any(e.kind == "picture" for e in recorder.events)
+        return pictured and bool(server.db.strip_fills())
+
+    wait_for(filled_and_pictured, 120)
     c.stop()
     dead = {r.width for r in server.db.strip_results() if r.verdict == "impossible"}
     assert {10, 11} <= dead
