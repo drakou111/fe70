@@ -147,7 +147,15 @@ def test_full_button_cycle(app, server):
         ),
         120,
     )
-    pump_until(app, lambda: app.picture_frame.winfo_ismapped(), 60)
+    # packed, not mapped: macOS clamps the window to a small CI screen and Tk then hides the bottom panel
+    pump_until(
+        app,
+        lambda: (
+            app.picture_frame.winfo_manager() == "pack"
+            and "Saved as" in app.picture_var.get()
+        ),
+        60,
+    )
     assert list((app.directory / "pictures").glob("*.png"))
     app.help_var.set("")
     app.stop_button.event_generate("<Enter>")
