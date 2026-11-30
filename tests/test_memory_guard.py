@@ -38,7 +38,9 @@ def test_impossible_reading_never_kills():
     assert not verdict.kill or "free" in verdict.reason
 
 
-def test_real_reading_over_the_cap_kills():
+def test_real_reading_over_the_cap_kills(monkeypatch):
+    # 9000 MB must count as believable even on a runner with less RAM plus swap than that
+    monkeypatch.setattr(memory_guard, "possible_memory_mb", lambda: 64 * 1024)
     verdict = memory_guard.check(FakeProcess(9000 * memory_guard.MB, 0), cap_mb=9216)
     assert verdict.kill and verdict.used_mb == 9000
 

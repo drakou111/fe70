@@ -7,7 +7,7 @@ from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
 
 from tests.conftest import wait_for
 from tests.test_update import public_bytes, publish
-from tilingvol.client import gui
+from tilingvol.client import gui, update
 from tilingvol.client.controller import State
 from tilingvol.client.gui import App
 
@@ -28,6 +28,8 @@ def app(tmp_path, monkeypatch, submit_key, server):
     monkeypatch.setenv("TILINGVOL_SUBMIT_KEY", submit_key.hex())
     monkeypatch.setenv("TILINGVOL_SERVER_URL", server.url)
     monkeypatch.setattr(gui, "FIRST_UPDATE_CHECK_S", 0.2)
+    # the published test release is a Windows one; other systems would see no update for themselves
+    monkeypatch.setattr(update, "current_platform", lambda: "windows")
     try:
         root = tk.Tk()
     except tk.TclError as error:

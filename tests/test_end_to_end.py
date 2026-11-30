@@ -1,5 +1,6 @@
 """Real server (uvicorn on localhost), real controller, real solver child processes."""
 
+import os
 import sys
 import threading
 import time
@@ -8,6 +9,7 @@ import pytest
 
 from tests.conftest import wait_for
 from tilingvol.client.controller import Controller, SolverRunner, State
+from tilingvol.client.memory_guard import installed_ram_mb
 from tilingvol.client.settings import PendingResults, Settings
 from tilingvol.shared.pieces import GUN
 from tilingvol.shared.protocol import SEARCH_BOARD, Job, Stage
@@ -47,10 +49,11 @@ def controller(tmp_path, submit_key):
 
 
 def settings(url: str, ram_mb: int = 4096, threads: int = 2) -> Settings:
+    # CI runners can be small (macOS: 7 GB, 3 cores); validated() rejects more than the machine has
     return Settings(
         name=NAME,
-        max_ram_mb=ram_mb,
-        max_threads=threads,
+        max_ram_mb=min(ram_mb, installed_ram_mb()),
+        max_threads=min(threads, os.cpu_count() or 1),
         server_url=url,
         search=SEARCH_BOARD,
     ).validated()
