@@ -26,10 +26,13 @@ EXACT_BINARY = (
     / "bundle"
     / ("exact_width.exe" if sys.platform == "win32" else "exact_width")
 )
-# MinGW's runtime DLLs would otherwise have to ship next to the program
-STATIC_FLAGS = (
-    ["-static"] if sys.platform == "win32" else ["-static-libstdc++", "-static-libgcc"]
-)
+# MinGW's runtime DLLs would otherwise have to ship next to the program; macOS always has its C++ runtime
+if sys.platform == "win32":
+    STATIC_FLAGS = ["-static"]
+elif sys.platform == "darwin":
+    STATIC_FLAGS = []
+else:
+    STATIC_FLAGS = ["-static-libstdc++", "-static-libgcc"]
 RUNTIME_DLLS = ("msvcp140.dll", "msvcp140_1.dll", "msvcp140_2.dll", "concrt140.dll")
 # the server needs none of these, and the client never imports them
 EXCLUDES = [
