@@ -8,6 +8,7 @@ import time
 import pytest
 
 from tests.conftest import wait_for
+from tilingvol.client import memory_guard
 from tilingvol.client.controller import Controller, SolverRunner, State
 from tilingvol.client.memory_guard import installed_ram_mb
 from tilingvol.client.settings import PendingResults, Settings
@@ -84,7 +85,10 @@ def test_finds_and_uploads_a_tiling(live_server, controller):
     assert recorder.has("A TILING WAS FOUND")
 
 
-def test_timeout_excludes_pauses(sib_config, make_live_server, controller):
+def test_timeout_excludes_pauses(sib_config, make_live_server, controller, monkeypatch):
+    # the size must be big enough to outlast the 4 s stage, but the search never gets near its RAM estimate;
+    # small CI runners (macOS: about 3 GB free) would otherwise refuse to start it
+    monkeypatch.setattr(memory_guard, "available_ram_mb", lambda: 64 * 1024)
     server = make_live_server(sib_config, piece=GUN, stages=(Stage(0, False, 4.0),))
     c, recorder = controller
     c.start(settings(server.url, ram_mb=8192, threads=1), requested=(140, 150))

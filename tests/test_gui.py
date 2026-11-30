@@ -127,9 +127,10 @@ def test_full_button_cycle(app, server):
     pump_until(app, lambda: app.state == State.IDLE, 10)
     assert not live_server.db.active_jobs()
     app.request_entry.set_value("")
-    app.threads_entry.set_value("4")
+    # 2 threads, not 4: the macOS CI runner has 3 cores, and more than the machine has is refused
+    app.threads_entry.set_value("2")
     app.parallel_entry.set_value("2")
-    assert app.share_var.get() == "each: 2 threads, 1.0 GB"
+    assert app.share_var.get() == "each: 1 threads, 1.0 GB"
     app.ram_entry.set_value("4")
     app.start_clicked()
     assert len(app.slots) == 2
@@ -139,7 +140,7 @@ def test_full_button_cycle(app, server):
         lambda: len({(j.width, j.height) for j in live_server.db.active_jobs()}) == 2,
         60,
     )
-    assert all(j.threads <= 2 for j in live_server.db.active_jobs())
+    assert all(j.threads <= 1 for j in live_server.db.active_jobs())
     pump_until(
         app,
         lambda: (
