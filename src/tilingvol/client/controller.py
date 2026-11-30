@@ -198,6 +198,7 @@ class SolverRunner:
                 self._queue,
                 self.keep_checkpoint,
                 self.exact_threads,
+                memory_guard.solver_soft_limit_mb(self.cap_mb),
             )
             self._watch_process()
             return

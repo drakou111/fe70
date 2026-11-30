@@ -119,7 +119,7 @@ def build_exact_binary() -> None:
     subprocess.run(
         [
             compiler,
-            "-O2",
+            "-O3",
             "-std=c++20",
             *STATIC_FLAGS,
             "-o",

@@ -1,6 +1,7 @@
 import pytest
 
 from tilingvol.client.model import build_model
+from tilingvol.client.settings import PendingResults
 from tilingvol.shared import token
 from tilingvol.shared.pieces import GUN, SIBLING, all_orientations
 from tilingvol.shared.verify import TilingError, verify_tiling
@@ -256,3 +257,49 @@ def test_last_reached_reads_as_time_ago():
     assert since(time.time() - 600).startswith("10 min ago")
     assert "retrying" in since(time.time() - SILENCE_WARNING_S - 1)
     assert "retrying" not in since(time.time() - 30)
+
+
+def damaged_copies(folder):
+    return list(folder.glob("pending_results.json.damaged-*"))
+
+
+@pytest.mark.parametrize("content", [b'[{"salt": "a"', b"{}", b"\xff\xfe"])
+def test_damaged_pending_results_are_kept(tmp_path, content):
+    pending = PendingResults(tmp_path)
+    pending.path.write_bytes(content)
+    assert pending.load() == []
+    pending.add({"salt": "new"})
+    assert pending.load() == [{"salt": "new"}]
+    (kept,) = damaged_copies(tmp_path)
+    assert kept.read_bytes() == content
+
+
+def test_good_results_survive_next_to_a_damaged_one(tmp_path):
+    pending = PendingResults(tmp_path)
+    pending.path.write_text('[{"salt": "a"}, 7, {"salt": "b"}]')
+    assert pending.load() == [{"salt": "a"}, {"salt": "b"}]
+    assert pending.load() == [{"salt": "a"}, {"salt": "b"}]
+    assert len(damaged_copies(tmp_path)) == 1
+
+
+@pytest.mark.parametrize("change", ["add", "remove"])
+def test_unreadable_pending_results_are_never_overwritten(
+    tmp_path, monkeypatch, change
+):
+    pending = PendingResults(tmp_path)
+    pending.add({"salt": "a"})
+    before = pending.path.read_bytes()
+    with monkeypatch.context() as patch:
+
+        def denied(*args, **kwargs):
+            raise PermissionError("denied")
+
+        patch.setattr(type(pending.path), "read_text", denied)
+        assert pending.load() == []
+        assert pending.path.read_bytes() == before  # a read moves nothing
+        if change == "add":
+            pending.add({"salt": "new"})
+        else:
+            pending.remove("a")
+    (kept,) = damaged_copies(tmp_path)
+    assert kept.read_bytes() == before

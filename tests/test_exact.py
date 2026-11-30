@@ -78,7 +78,7 @@ def exact_binary(tmp_path_factory) -> Path:
     subprocess.run(
         [
             compiler,
-            "-O2",
+            "-O3",
             "-std=c++20",
             *static,
             "-o",
@@ -371,6 +371,20 @@ def test_threads_change_nothing_but_the_time(use_binary, tmp_path):
             one = run_binary(use_binary, tmp_path, width, lookahead)
             four = run_binary(use_binary, tmp_path, width, lookahead, threads=4)
             assert without_seconds(one) == without_seconds(four), (width, lookahead)
+
+
+def test_the_memory_budget_changes_nothing_but_the_memory(use_binary, tmp_path):
+    for width in (SIB_DEAD[0], SIB_FOREVER[0], SIB_RECTANGLE[0], LONG_RECTANGLE_WIDTH):
+        for lookahead in (0, 3):
+            runs = [
+                run_binary(
+                    use_binary, tmp_path, width, lookahead, threads=4, extra=budget
+                )
+                # no budget, one that nothing fits in, and one that everything does
+                for budget in ((), ("--memory-mb", "1"), ("--memory-mb", "1000000"))
+            ]
+            assert without_seconds(runs[0]) == without_seconds(runs[1]), width
+            assert without_seconds(runs[0]) == without_seconds(runs[2]), width
 
 
 def test_a_repeat_of_an_unkept_row_is_confirmed_one_period_later(use_binary, tmp_path):

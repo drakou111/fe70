@@ -5,8 +5,10 @@ choice for what to search, this computer's sensible share for RAM and threads). 
 into Settings, the concrete values the searches run with."""
 
 import json
+import logging
 import os
 import threading
+import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -20,6 +22,8 @@ from tilingvol.shared.protocol import (
     SEARCHES,
     parse_custom_stages,
 )
+
+log = logging.getLogger(__name__)
 
 DEV_SERVER_URL = "http://127.0.0.1:8000"
 
@@ -329,7 +333,8 @@ class SettingsStore:
 
 
 class PendingResults:
-    """Finished results are written here before sending, so a server outage never loses one."""
+    """Finished results are written here before sending, so a server outage never loses one. A damaged file
+    is renamed, never overwritten: it may hold results worth days of compute."""
 
     def __init__(self, directory: Path) -> None:
         self.path = directory / "pending_results.json"
@@ -337,21 +342,49 @@ class PendingResults:
 
     def load(self) -> list[dict]:
         with self.lock:
-            if not self.path.exists():
-                return []
             try:
-                items = json.loads(self.path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                return []  # never wedge the sender on a damaged file
-            return items if isinstance(items, list) else []
+                return self._read()
+            except OSError:
+                # may pass (permissions, a disk that went away): leave the file where it is for now
+                log.exception("cannot read %s", self.path)
+                return []
 
     def add(self, submission: dict) -> None:
         with self.lock:
-            self._save(self.load() + [submission])
+            self._save(self._read_to_change() + [submission])
 
     def remove(self, salt: str) -> None:
         with self.lock:
-            self._save([s for s in self.load() if s["salt"] != salt])
+            self._save([s for s in self._read_to_change() if s["salt"] != salt])
+
+    def _read(self) -> list[dict]:
+        if not self.path.exists():
+            return []
+        try:
+            items = json.loads(self.path.read_text(encoding="utf-8"))
+        except ValueError:
+            items = None
+        if not isinstance(items, list):
+            self._set_aside()
+            return []
+        good = [item for item in items if isinstance(item, dict) and "salt" in item]
+        if len(good) < len(items):
+            self._set_aside()
+            self._save(good)
+        return good
+
+    def _read_to_change(self) -> list[dict]:
+        """Saving replaces the file, so one that cannot be read is moved out of the way first."""
+        try:
+            return self._read()
+        except OSError:
+            self._set_aside()
+            return []
+
+    def _set_aside(self) -> None:
+        target = self.path.with_name(f"{self.path.name}.damaged-{time.time_ns()}")
+        os.replace(self.path, target)
+        log.error("%s could not be read; kept as %s", self.path.name, target.name)
 
     def _save(self, items: list[dict]) -> None:
         atomic_write_text(self.path, json.dumps(items))

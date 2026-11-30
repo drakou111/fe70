@@ -60,7 +60,91 @@
 #include <sys/mman.h>
 #endif
 
+#ifdef __APPLE__
+#include <libproc.h>
+#include <os/lock.h>
+#include <sys/resource.h>
+#include <unistd.h>
+#elif defined(_WIN32)
+#include <psapi.h>
+#else
+#include <unistd.h>
+#endif
+
 namespace {
+
+// Bytes this process holds, as the app's memory guard counts them; 0 when the OS does not say.
+uint64_t memoryInUse() {
+#ifdef __APPLE__
+    rusage_info_v0 info{};
+    if (proc_pid_rusage(getpid(), RUSAGE_INFO_V0, reinterpret_cast<rusage_info_t*>(&info)) != 0) return 0;
+    return info.ri_phys_footprint;
+#elif defined(_WIN32)
+    PROCESS_MEMORY_COUNTERS_EX info{};
+    info.cb = sizeof info;
+    if (!K32GetProcessMemoryInfo(GetCurrentProcess(), reinterpret_cast<PROCESS_MEMORY_COUNTERS*>(&info), sizeof info)) return 0;
+    return info.PrivateUsage;
+#else
+    FILE* f = fopen("/proc/self/statm", "r");
+    if (!f) return 0;
+    unsigned long long total = 0, resident = 0;
+    const int got = fscanf(f, "%llu %llu", &total, &resident);
+    fclose(f);
+    return got == 2 ? resident * (uint64_t)sysconf(_SC_PAGESIZE) : 0;
+#endif
+}
+
+// --memory-mb: what the run may hold. Where a layer fits, its states and sets stay in memory between phases and
+// files are written and read while the next step computes; where it would not, they wait on disk and I/O is done
+// before the next step starts. Without a budget nothing counts as fitting. The results are the same either way.
+uint64_t memoryBudget = 0;
+bool fits(uint64_t more) {
+    if (memoryBudget == 0) return false;
+    const uint64_t used = memoryInUse();
+    return used != 0 && used + more <= memoryBudget;
+}
+
+// bytes per item that the next phase is expected to need, from the sizes of its records and hash slots (a table is
+// at most 70% full), with half as much again for a layer that grows
+constexpr uint64_t EXPAND_BYTES_PER_STATE = 48;
+constexpr uint64_t SUBSET_BYTES_PER_SET = 28;
+constexpr uint64_t SUBSET_BYTES_PER_MEMBER = 6;
+
+// One task at a time on its own thread (reading or writing a file while the others compute).
+class Background {
+public:
+    Background() = default;
+    Background(const Background&) = delete;
+    Background& operator=(const Background&) = delete;
+    ~Background() { wait(); }
+    template <class Task>
+    void start(Task task) {
+        wait();
+        thread = std::thread(std::move(task));
+    }
+    void wait() {
+        if (thread.joinable()) thread.join();
+    }
+
+private:
+    std::thread thread;
+};
+
+// A shard's lock. It is held for tens of nanoseconds by many threads: macOS's std::mutex parks its waiters in the
+// kernel far too early for that (half of a run's CPU time), os_unfair_lock does not.
+#ifdef __APPLE__
+class ShardLock {
+public:
+    void lock() { os_unfair_lock_lock(&l); }
+    bool try_lock() { return os_unfair_lock_trylock(&l); }
+    void unlock() { os_unfair_lock_unlock(&l); }
+
+private:
+    os_unfair_lock l = OS_UNFAIR_LOCK_INIT;
+};
+#else
+using ShardLock = std::mutex;
+#endif
 
 // A layer's big arrays get whole pages from the OS and give them back when freed. From the heap, the shards'
 // vectors (around a megabyte each, regrown and freed every layer) left about a third of the peak as free
@@ -106,6 +190,48 @@ struct PageAllocator {
 };
 template <class T>
 using BigVector = std::vector<T, PageAllocator<T>>;
+// The same, with elements that resize() adds left as they are: zero in a fresh vector that never grew or shrank,
+// otherwise anything. For arrays that are filled right after they are sized, and for fresh hash tables. It also
+// keeps reserved memory untouched, so reserving more than is used costs nothing where the OS overcommits.
+template <class T>
+struct RawAllocator : PageAllocator<T> {
+    using value_type = T;
+    RawAllocator() = default;
+    template <class U>
+    RawAllocator(const RawAllocator<U>&) {}
+    template <class U>
+    struct rebind { using other = RawAllocator<U>; };
+    T* allocate(size_t n) {
+        const size_t bytes = n * sizeof(T);
+        void* p = bytes < PAGE_ALLOC_MIN ? std::calloc(1, bytes) : allocatePages(bytes);
+        if (!p) throw std::bad_alloc();
+        return static_cast<T*>(p);
+    }
+    template <class U>
+    void construct(U*) {}
+    template <class U, class... Args>
+    void construct(U* p, Args&&... args) { ::new ((void*)p) U(std::forward<Args>(args)...); }
+    friend bool operator==(const RawAllocator&, const RawAllocator&) { return true; }
+};
+template <class T>
+using RawVector = std::vector<T, RawAllocator<T>>;
+
+// n elements with whatever contents: unlike resize(), growing neither copies the old ones nor doubles the capacity
+template <class T>
+void refit(RawVector<T>& v, size_t n) {
+    if (n > v.capacity()) {
+        RawVector<T>().swap(v);
+        v.reserve(n + n / 8);
+    }
+    v.resize(n);
+}
+
+// Room reserved for a shard beyond the previous layer's count. Windows charges reserved memory as if it were used.
+#ifdef _WIN32
+constexpr bool RESERVE_SHARDS = false;
+#else
+constexpr bool RESERVE_SHARDS = true;
+#endif
 
 using Cell = std::pair<int, int>;  // (row, col)
 constexpr int SYMBOLS = 64;        // 6 rows of occupancy per column
@@ -124,6 +250,8 @@ constexpr int MAX_THREADS = 256;
 constexpr size_t SMALL_ROW_STATES = 1 << 15;
 // kept rows this small stay in memory for the last `lookahead` rows, to find the exact death row
 constexpr size_t RECENT_ROW_STATES = 1 << 22;
+// layers smaller than this are summarized on one thread
+constexpr size_t SUMMARY_THREAD_STATES = 1 << 14;
 
 [[noreturn]] void fail(const std::string& message) {
     std::cerr << "error: " << message << "\n" << std::flush;
@@ -623,7 +751,8 @@ void makeRoom(V& v, size_t more) {
 class ShardTable {
 public:
     explicit ShardTable(size_t expected = 0) {
-        slots.assign(std::max<size_t>(MIN_SLOTS, expected * 11 / 7 + 1), 0);
+        Slots fresh(std::max<size_t>(MIN_SLOTS, expected * 11 / 7 + 1));
+        slots.swap(fresh);
     }
     template <class Eq, class Make, class HashOf>
     int32_t findOrInsert(uint64_t h, Eq eq, Make make, HashOf hashOf) {
@@ -644,14 +773,22 @@ private:
     static constexpr size_t MIN_SLOTS = 64;
     static constexpr uint32_t ID_MASK = (1u << 24) - 1;
     static_assert(SHARD_LIMIT <= ID_MASK, "a shard's ids must fit a slot");
-    BigVector<uint32_t> slots;
+    using Slots = RawVector<uint32_t>;
+    Slots slots;
     size_t count = 0;
+public:
+    void prefetchSlot(uint64_t h) const { __builtin_prefetch(&slots[home(h)]); }
+    int32_t peek(uint64_t h) const {
+        uint32_t v = slots[home(h)];
+        return v != 0 && v >> 24 == ((uint32_t)(h >> 32) & 0xFF) ? (int32_t)(v & ID_MASK) - 1 : -1;
+    }
+private:
     size_t home(uint64_t h) const { return (size_t)(((h & 0xFFFFFFFFULL) * slots.size()) >> 32); }
     template <class HashOf>
     void grow(HashOf hashOf) {
-        BigVector<uint32_t> old;
+        Slots old;
         old.swap(slots);
-        slots.assign(old.size() * 2, 0);
+        { Slots fresh(old.size() * 2); slots.swap(fresh); }
         for (uint32_t slot : old) {
             if (slot == 0) continue;
             size_t i = home(hashOf((int32_t)(slot & ID_MASK) - 1));
@@ -715,18 +852,78 @@ public:
     }
 };
 
+// A task's items (by their hashes) grouped by shard, so that each shard is locked once per task instead of once per
+// item, and its memory can be prefetched meanwhile.
+struct Buckets {
+    std::vector<uint32_t> order;
+    std::array<uint32_t, SHARDS + 1> at{};
+    void build(const std::vector<uint64_t>& h) {
+        at.fill(0);
+        for (uint64_t x : h) at[shardOf(x) + 1]++;
+        for (uint32_t k = 0; k < SHARDS; k++) at[k + 1] += at[k];
+        order.resize(h.size());
+        auto pos = at;
+        for (uint32_t i = 0; i < h.size(); i++) order[pos[shardOf(h[i])]++] = i;
+    }
+    // body(shard, its items, their number) under each shard's lock, starting at shard `first` (so that tasks meet
+    // rarely); a shard that is busy is left for a second round
+    template <class LockOf, class Body>
+    void each(uint32_t first, LockOf lockOf, Body body) const {
+        std::array<uint8_t, SHARDS> todo;
+        uint32_t left = 0;
+        for (uint32_t k = 0; k < SHARDS; k++) { todo[k] = at[k] != at[k + 1]; left += todo[k]; }
+        first &= SHARDS - 1;
+        for (int round = 0; left > 0; round++)
+            for (uint32_t j = 0; j < SHARDS; j++) {
+                uint32_t k = (first + j) & (SHARDS - 1);
+                if (!todo[k]) continue;
+                auto& l = lockOf(k);
+                if (round == 0) { if (!l.try_lock()) continue; } else l.lock();
+                body(k, order.data() + at[k], at[k + 1] - at[k]);
+                l.unlock();
+                todo[k] = 0;
+                left--;
+            }
+    }
+};
+
 template <class T, class Hash>
 class ShardedIds {
 public:
     // `expected`: about how many items will come (the previous layer's count), so tables rarely grow
     explicit ShardedIds(size_t expected = 0) {
-        for (auto& s : shards) s.table = ShardTable(perShard(expected));
+        for (auto& s : shards) {
+            s.table = ShardTable(perShard(expected));
+            if (RESERVE_SHARDS) s.items.reserve(perShard(expected) * 3 / 2);
+        }
+    }
+    template <class Set>
+    void internBatch(const std::vector<T>& in, const std::vector<uint64_t>& h, Buckets& bk, uint32_t first, Set set) {
+        bk.build(h);
+        bk.each(first, [&](uint32_t k) -> ShardLock& { return shards[k].m; }, [&](uint32_t k, const uint32_t* idx, uint32_t n) {
+            Shard& s = shards[k];
+            for (uint32_t i = 0; i < n; i++) s.table.prefetchSlot(h[idx[i]]);
+            for (uint32_t i = 0; i < n; i++) if (int32_t id = s.table.peek(h[idx[i]]); id >= 0) __builtin_prefetch(&s.items[id]);
+            for (uint32_t i = 0; i < n; i++) {
+                const T& item = in[idx[i]];
+                int32_t local = s.table.findOrInsert(
+                    h[idx[i]], [&](int32_t id) { return s.items[id] == item; },
+                    [&]() {
+                        if (s.items.size() >= SHARD_LIMIT) fail("too many states in one layer for 32-bit ids");
+                        makeRoom(s.items, 1);
+                        s.items.push_back(item);
+                        return (int32_t)s.items.size() - 1;
+                    },
+                    [&](int32_t id) { return Hash{}(s.items[id]); });
+                set(idx[i], (uint32_t)local << SHARD_BITS | k);
+            }
+        });
     }
     uint32_t intern(const T& item) {
         uint64_t h = Hash{}(item);
         uint32_t k = shardOf(h);
         Shard& s = shards[k];
-        std::lock_guard<std::mutex> lock(s.m);
+        std::lock_guard<ShardLock> lock(s.m);
         int32_t local = s.table.findOrInsert(
             h, [&](int32_t id) { return s.items[id] == item; },
             [&]() {
@@ -754,8 +951,8 @@ public:
     }
 
 private:
-    struct Shard {
-        std::mutex m;
+    struct alignas(128) Shard {
+        ShardLock m;
         ShardTable table;
         BigVector<T> items;
     };
@@ -767,28 +964,40 @@ uint64_t hashInts(const int32_t* p, size_t n);
 // Sets of int32 (sorted, as the caller hands them in) interned like ShardedIds.
 class ShardedSets {
 public:
-    explicit ShardedSets(size_t expected = 0) {
-        for (auto& s : shards) s.table = ShardTable(perShard(expected));
+    explicit ShardedSets(size_t expected = 0, size_t expectedPool = 0) {
+        for (auto& s : shards) {
+            s.table = ShardTable(perShard(expected));
+            if (RESERVE_SHARDS) { s.start.reserve(perShard(expected) * 3 / 2 + 1); s.pool.reserve(perShard(expectedPool) * 3 / 2); }
+        }
     }
-    uint32_t intern(const std::vector<int32_t>& set) {
-        uint64_t h = hashInts(set.data(), set.size());
-        uint32_t k = shardOf(h);
-        Shard& s = shards[k];
-        std::lock_guard<std::mutex> lock(s.m);
-        auto same = [&](int32_t id) {
-            uint64_t a = s.start[id], b = s.start[id + 1];
-            return b - a == set.size() && std::equal(set.begin(), set.end(), s.pool.begin() + a);
-        };
-        int32_t local = s.table.findOrInsert(h, same, [&]() {
-            if (s.start.size() > SHARD_LIMIT) fail("too many states in one layer for 32-bit ids");
-            if (s.pool.size() + set.size() > UINT32_MAX) fail("a layer's sets are too large for 32-bit offsets");
-            makeRoom(s.pool, set.size());
-            s.pool.insert(s.pool.end(), set.begin(), set.end());
-            makeRoom(s.start, 1);
-            s.start.push_back((uint32_t)s.pool.size());
-            return (int32_t)s.start.size() - 2;
-        }, [&](int32_t id) { return hashInts(s.pool.data() + s.start[id], s.start[id + 1] - s.start[id]); });
-        return (uint32_t)local << SHARD_BITS | k;
+    // set i is pool[at[i]..at[i+1])
+    template <class Set>
+    void internBatch(const std::vector<int32_t>& in, const std::vector<uint32_t>& at, const std::vector<uint64_t>& h, Buckets& bk, uint32_t first, Set set) {
+        bk.build(h);
+        bk.each(first, [&](uint32_t k) -> ShardLock& { return shards[k].m; }, [&](uint32_t k, const uint32_t* idx, uint32_t n) {
+            Shard& s = shards[k];
+            for (uint32_t i = 0; i < n; i++) s.table.prefetchSlot(h[idx[i]]);
+            for (uint32_t i = 0; i < n; i++) if (int32_t id = s.table.peek(h[idx[i]]); id >= 0) __builtin_prefetch(&s.start[id]);
+            for (uint32_t i = 0; i < n; i++) if (int32_t id = s.table.peek(h[idx[i]]); id >= 0) __builtin_prefetch(s.pool.data() + s.start[id]);
+            for (uint32_t i = 0; i < n; i++) {
+                const int32_t* p = in.data() + at[idx[i]];
+                const size_t len = at[idx[i] + 1] - at[idx[i]];
+                auto same = [&](int32_t id) {
+                    uint64_t a = s.start[id], b = s.start[id + 1];
+                    return b - a == len && std::equal(p, p + len, s.pool.begin() + a);
+                };
+                int32_t local = s.table.findOrInsert(h[idx[i]], same, [&]() {
+                    if (s.start.size() > SHARD_LIMIT) fail("too many states in one layer for 32-bit ids");
+                    if (s.pool.size() + len > UINT32_MAX) fail("a layer's sets are too large for 32-bit offsets");
+                    makeRoom(s.pool, len);
+                    s.pool.insert(s.pool.end(), p, p + len);
+                    makeRoom(s.start, 1);
+                    s.start.push_back((uint32_t)s.pool.size());
+                    return (int32_t)s.start.size() - 2;
+                }, [&](int32_t id) { return hashInts(s.pool.data() + s.start[id], s.start[id + 1] - s.start[id]); });
+                set(idx[i], (uint32_t)local << SHARD_BITS | k);
+            }
+        });
     }
     bool empty() const {
         for (auto& s : shards) if (s.start.size() > 1) return false;
@@ -811,8 +1020,8 @@ public:
     }
 
 private:
-    struct Shard {
-        std::mutex m;
+    struct alignas(128) Shard {
+        ShardLock m;
         ShardTable table;
         BigVector<int32_t> pool;
         BigVector<uint32_t> start{0};
@@ -957,20 +1166,21 @@ void writeValue(FILE* f, const T& v, const char* what) { writeAll(f, &v, sizeof 
 template <class T>
 T readValue(FILE* f, const char* what) { T v; readAll(f, &v, sizeof v, what); return v; }
 
-// The transducer's output layers in a scratch file, each as n, e, acc[n], off[n+1] (uint32), sym[e],
+// The transducer's output layers in a scratch file, each as acc[n], off[n+1] (uint32), sym[e],
 // tgt[e] (local ids in the next layer); writeLayer() streams them there straight from the tasks' buffers.
 struct DiskSink {
     FILE* f = nullptr;
     bool isEmpty = false;
-    std::vector<int64_t> layerPos;
+    struct LayerAt { int64_t pos; uint64_t states, edges; };
+    std::vector<LayerAt> layers;
     void empty() { isEmpty = true; }
 };
 
 // One layer of a layered DFA: the states after d symbols, with edges into the next layer (local ids).
 struct Layer {
-    std::vector<uint8_t> acc, sym;
-    std::vector<uint32_t> off{0};
-    std::vector<int32_t> tgt;
+    RawVector<uint8_t> acc, sym;
+    RawVector<uint32_t> off{0};
+    RawVector<int32_t> tgt;
     size_t size() const { return acc.size(); }
 };
 
@@ -1065,7 +1275,8 @@ public:
     void get(size_t d, Layer& l) const {
         const uint64_t n = statesAt(d), e = d < layers.size() ? layers[d].edges : 0;
         l.acc.resize(n);
-        l.off.assign(n + 1, 0);
+        l.off.resize(n + 1);
+        l.off[0] = 0;
         l.sym.resize(e);
         l.tgt.resize(e);
         if (n == 0) return;
@@ -1163,42 +1374,50 @@ struct WindowFilter {
 // bad window is never made: the row comes out already pruned. A symbol outside the filter's alphabet sets
 // *uncovered (the caller then builds the row without the filter).
 constexpr size_t EXPAND_CHUNK = 1 << 12;  // transducer states per task
-constexpr size_t SUBSET_CHUNK = 1 << 10;  // subset states per task
+constexpr size_t SUBSET_CHUNK = 1 << 12;  // subset states per task
+constexpr size_t INSERTION_SORT_MAX = 32;
+constexpr size_t RECORDS_AHEAD = 8, OVERFLOW_AHEAD = 3;  // sets prefetched ahead in the subset phase
 constexpr size_t MINIMIZE_CHUNK = 1 << 14;  // raw states per task when minimizing
 
-// A transducer state's moves, in one record so that the subset phase, which visits states in no useful order,
-// pays one cache miss for the record and one for the moves. Both are packed: after the states themselves they
-// are a layer's largest arrays.
-struct __attribute__((packed)) MoveRef {
-    uint32_t start;  // in its expansion chunk's moves
-    uint16_t count : 15;
-    uint16_t accepting : 1;
-};
+// A transducer state's moves. The subset phase visits states in no useful order, so the record holds up to two
+// moves itself (a state has 1.3 to 1.5 on average) and costs one cache miss; a state with more keeps them all in
+// its expansion chunk's overflow. Packed: after the states themselves these are a layer's largest array.
 struct __attribute__((packed)) Move {
     uint32_t tgt;  // interned id, then dense id in the next layer
     uint8_t sym;
 };
-static_assert(sizeof(MoveRef) == 6 && sizeof(Move) == 5, "moves and their records should pack");
-constexpr size_t MAX_STATE_MOVES = (1 << 15) - 1;
+struct __attribute__((packed)) StateMoves {
+    uint32_t a, b;  // targets; for an overflowing state its first move in the overflow and their number
+    uint16_t symA : 6;
+    uint16_t symB : 6;
+    uint16_t accepting : 1;
+    uint16_t kind : 2;  // the number of moves, or OVERFLOWING
+};
+constexpr unsigned OVERFLOWING = 3;
+static_assert(sizeof(StateMoves) == 10 && sizeof(Move) == 5, "moves and their records should pack");
+static_assert(SYMBOLS <= 1 << 6, "a symbol fits a record");
 
 struct LayerOutput {  // one task's share of a layer, in subset-state order
     std::vector<uint8_t> acc, degree, sym;
     std::vector<uint32_t> tgt;  // interned ids until the next layer is numbered
 };
 
-void writeLayer(std::vector<LayerOutput>& parts, const ShardOffsets& next, DiskSink& sink, Workers& workers) {
+// targets from interned ids to the next layer's dense ones
+void numberTargets(std::vector<LayerOutput>& parts, const ShardOffsets& next, Workers& workers) {
     workers.forRange(parts.size(), 1, [&](size_t b, size_t e) {
         for (size_t p = b; p < e; p++) for (auto& t : parts[p].tgt) t = (uint32_t)next.dense(t);
     });
+}
+
+// frees the parts as it goes
+void writeParts(std::vector<LayerOutput>& parts, DiskSink& sink) {
     uint64_t n = 0, e = 0;
     for (const auto& part : parts) {
         n += part.acc.size();
         e += part.sym.size();
     }
     if (e > UINT32_MAX) fail("a layer has too many edges for 32-bit offsets");
-    sink.layerPos.push_back(FTELL(sink.f));
-    writeValue(sink.f, n, "scratch");
-    writeValue(sink.f, e, "scratch");
+    sink.layers.push_back({FTELL(sink.f), n, e});
     for (const auto& part : parts) writeAll(sink.f, part.acc.data(), part.acc.size(), "scratch");
     uint32_t edges = 0;
     writeValue(sink.f, edges, "scratch");
@@ -1218,6 +1437,11 @@ void writeLayer(std::vector<LayerOutput>& parts, const ShardOffsets& next, DiskS
         writeAll(sink.f, part.tgt.data(), 4 * part.tgt.size(), "scratch");
         std::vector<uint32_t>().swap(part.tgt);
     }
+}
+
+void writeLayer(std::vector<LayerOutput>& parts, const ShardOffsets& next, DiskSink& sink, Workers& workers) {
+    numberTargets(parts, next, workers);
+    writeParts(parts, sink);
 }
 
 // A scratch file holding one layer's data between the phase that makes it and the phase that reads it back
@@ -1265,15 +1489,21 @@ class SpilledStates {
 public:
     explicit SpilledStates(std::string path) : file(std::move(path)) {}
     void store(const std::vector<NState>& items) {
-        file.reset();
-        file.append(items.data(), items.size() * sizeof(NState));
-        count = items.size();
+        Segmented<NState> all(items);
+        store(all);
     }
-    // frees the segments; their offsets stay with the caller
+    // takes the segments (in memory until spill()); their offsets stay with the caller
     void store(Segmented<NState>& items) {
-        file.reset();
         count = items.size();
-        for (auto& segment : items.segment) {
+        mem = std::move(items);
+        inMemory = true;
+    }
+    // to disk, unless they are there already
+    void spill() {
+        if (!inMemory) return;
+        inMemory = false;
+        file.reset();
+        for (auto& segment : mem.segment) {
             file.append(segment.data(), segment.size() * sizeof(NState));
             BigVector<NState>().swap(segment);
         }
@@ -1281,11 +1511,22 @@ public:
     size_t size() const { return count; }
     void read(size_t lo, size_t hi, std::vector<NState>& buf) {
         buf.resize(hi - lo);
+        if (inMemory) {
+            size_t i = lo;
+            for (uint32_t k = mem.offsets.shardOf(lo); i < hi; k++) {
+                size_t a = i - mem.offsets.start[k], m = std::min<size_t>(hi - i, mem.segment[k].size() - a);
+                std::copy_n(mem.segment[k].data() + a, m, buf.data() + (i - lo));
+                i += m;
+            }
+            return;
+        }
         file.read(lo * sizeof(NState), buf.data(), (hi - lo) * sizeof(NState));
     }
 
 private:
     SpillFile file;
+    Segmented<NState> mem;
+    bool inMemory = false;
     size_t count = 0;
 };
 
@@ -1295,19 +1536,26 @@ private:
 class SpilledSets {
 public:
     explicit SpilledSets(std::string path) : file(std::move(path)) {}
-    // frees `sets`
-    void store(SegmentedSets& sets) {
-        file.reset();
+    // takes `sets`; their members stay in memory or go to disk
+    void store(SegmentedSets& sets, bool keep) {
+        inMemory = keep;
+        if (!keep) file.reset();
         offsets = sets.offsets;
         poolTotal = 0;
         for (uint32_t k = 0; k < SHARDS; k++) {
             base[k] = poolTotal;
-            file.append(sets.pool[k].data(), sets.pool[k].size() * sizeof(int32_t));
             poolTotal += sets.pool[k].size();
+            BigVector<int32_t>().swap(mem[k]);
+            if (keep) mem[k] = std::move(sets.pool[k]);
+            else file.append(sets.pool[k].data(), sets.pool[k].size() * sizeof(int32_t));
             BigVector<int32_t>().swap(sets.pool[k]);
             start[k] = std::move(sets.start[k]);
             BigVector<uint32_t>().swap(sets.start[k]);
         }
+    }
+    // forgets the members, which are no longer needed
+    void drop() {
+        for (auto& pool : mem) BigVector<int32_t>().swap(pool);
     }
     size_t size() const { return offsets.total(); }
     uint64_t poolSize() const { return poolTotal; }
@@ -1323,15 +1571,32 @@ public:
         const uint64_t j = d - offsets.start[k];
         return start[k][j + 1] - start[k][j];
     }
+    void lengths(uint64_t lo, uint64_t hi, std::vector<uint32_t>& at) const {
+        uint32_t sum = 0;
+        uint64_t i = lo;
+        for (uint32_t k = offsets.shardOf(lo); i < hi; k++)
+            for (uint64_t j = i - offsets.start[k]; i < hi && i < offsets.start[k + 1]; j++, i++) at.push_back(sum += start[k][j + 1] - start[k][j]);
+    }
     // the members of sets lo..hi-1, in order
     void read(uint64_t lo, uint64_t hi, std::vector<int32_t>& buf) {
         const uint64_t a = begin(lo), b = begin(hi);
         buf.resize(b - a);
-        file.read(a * sizeof(int32_t), buf.data(), (b - a) * sizeof(int32_t));
+        if (!inMemory) {
+            file.read(a * sizeof(int32_t), buf.data(), (b - a) * sizeof(int32_t));
+            return;
+        }
+        uint64_t i = a;
+        for (uint32_t k = a < b ? offsets.shardOf(lo) : 0; i < b; k++) {
+            uint64_t x = i - base[k], m = std::min<uint64_t>(b - i, mem[k].size() - x);
+            std::copy_n(mem[k].data() + x, m, buf.data() + (i - a));
+            i += m;
+        }
     }
 
 private:
     SpillFile file;
+    std::array<BigVector<int32_t>, SHARDS> mem;
+    bool inMemory = false;
     ShardOffsets offsets;
     std::array<BigVector<uint32_t>, SHARDS> start;
     std::array<uint64_t, SHARDS> base{};
@@ -1377,14 +1642,14 @@ void transduceLayered(const std::vector<Orientation>& oris, const LayeredDfa& in
     std::vector<int32_t> first(cur.size());
     for (size_t i = 0; i < cur.size(); i++) first[i] = (int32_t)i;
     if (filter) first.push_back(-(filter->start + 1));
-    // between their phases, a layer's states and sets wait on disk: the peak is then one layer's moves and
-    // hash tables, not those plus the states and sets
+    // between their phases, a layer's states and sets wait on disk unless they fit in memory: the peak is then one
+    // layer's moves and hash tables, not those plus the states and sets
     SpilledStates nstates(files.fresh());
     nstates.store(cur);
     SpilledSets setsOf(files.fresh());
     {
         SegmentedSets firstSets(first);
-        setsOf.store(firstSets);
+        setsOf.store(firstSets, false);
     }
 
     // EXACT_WIDTH_STATS: the layer with the largest working set, the duplication of produced states, and the
@@ -1397,35 +1662,62 @@ void transduceLayered(const std::vector<Orientation>& oris, const LayeredDfa& in
     auto clock = [] { return std::chrono::steady_clock::now(); };
     auto seconds = [](auto a, auto b) { return std::chrono::duration<double>(b - a).count(); };
 
+    Background writer;  // writes a layer's output while the next layer is expanded
     while (true) {
         const auto tExpand = clock();
         // every transducer state's moves, with targets as ids of the next layer
         size_t n = nstates.size(), chunks = (n + EXPAND_CHUNK - 1) / EXPAND_CHUNK;
-        std::vector<BigVector<Move>> moves(chunks);
-        BigVector<MoveRef> refs(n);
+        std::vector<std::vector<Move>> overflow(chunks);
+        RawVector<StateMoves> records(n);
         auto nextStates = std::make_unique<ShardedIds<NState, NStateHash>>(n);
         workers.forRange(chunks, 1, [&](size_t b, size_t e) {
             std::vector<std::pair<int, NState>> local;
-            std::vector<Move> chunk;  // copied out at its exact size: no growth slack, no growth garbage
-            std::vector<NState> states;
+            std::vector<Move> chunk, more;
+            std::vector<uint32_t> ends;  // where each state's moves end in `chunk`
+            std::vector<NState> states, prod;
+            std::vector<uint64_t> hashes;
+            Buckets bk;
             for (size_t c = b; c < e; c++) {
                 chunk.clear();
+                ends.clear();
+                prod.clear();
+                hashes.clear();
                 const size_t lo = c * EXPAND_CHUNK, hi = std::min(n, (c + 1) * EXPAND_CHUNK);
                 nstates.read(lo, hi, states);
                 for (size_t id = lo; id < hi; id++) {
                     const NState& from = states[id - lo];
                     expand(from, local);
-                    MoveRef& ref = refs[id];
-                    ref.accepting = isAccept(from);
-                    ref.start = (uint32_t)chunk.size();
+                    records[id].accepting = isAccept(from);
                     for (auto& [sy, t] : local) {
                         if (sy < 0) continue;
-                        chunk.push_back(Move{nextStates->intern(t), (uint8_t)sy});
+                        chunk.push_back(Move{0, (uint8_t)sy});
+                        prod.push_back(t);
+                        hashes.push_back(NStateHash{}(t));
                     }
-                    if (chunk.size() - ref.start > MAX_STATE_MOVES) fail("a transducer state has too many moves");
-                    ref.count = (uint16_t)(chunk.size() - ref.start);
+                    ends.push_back((uint32_t)chunk.size());
                 }
-                moves[c].assign(chunk.begin(), chunk.end());
+                nextStates->internBatch(prod, hashes, bk, (uint32_t)(c * 37), [&](uint32_t i, uint32_t id) { chunk[i].tgt = id; });
+                more.clear();
+                uint32_t from = 0;
+                for (size_t id = lo; id < hi; id++) {
+                    const uint32_t to = ends[id - lo], count = to - from;
+                    StateMoves& r = records[id];
+                    if (count >= OVERFLOWING) {
+                        r.kind = OVERFLOWING;
+                        r.a = (uint32_t)more.size();
+                        r.b = count;
+                        r.symA = r.symB = 0;
+                        more.insert(more.end(), chunk.begin() + from, chunk.begin() + to);
+                    } else {
+                        r.kind = (uint16_t)count;
+                        r.a = count > 0 ? chunk[from].tgt : 0;
+                        r.symA = count > 0 ? chunk[from].sym : 0;
+                        r.b = count > 1 ? chunk[from + 1].tgt : 0;
+                        r.symB = count > 1 ? chunk[from + 1].sym : 0;
+                    }
+                    from = to;
+                }
+                overflow[c].assign(more.begin(), more.end());  // at its exact size
             }
         });
         // the subset phase needs only this layer's moves: the next layer's states replace this layer's on disk
@@ -1435,50 +1727,68 @@ void transduceLayered(const std::vector<Orientation>& oris, const LayeredDfa& in
             nextStates.reset();
             followingOffsets = following.offsets;
             nstates.store(following);
+            if (!fits(setsOf.poolSize() * SUBSET_BYTES_PER_MEMBER + setsOf.size() * SUBSET_BYTES_PER_SET)) nstates.spill();
         }
         in.get(++inputDepth, input);
-        uint64_t moveTotal = 0;
-        for (const auto& m : moves) moveTotal += m.size();
+        std::atomic<uint64_t> moveTotal{0};
         const auto tSubset = clock();
         workers.forRange(chunks, 1, [&](size_t b, size_t e) {
-            for (size_t c = b; c < e; c++) for (auto& m : moves[c]) m.tgt = (uint32_t)followingOffsets.dense(m.tgt);
+            uint64_t moves = 0;
+            for (size_t c = b; c < e; c++) {
+                for (size_t id = c * EXPAND_CHUNK; id < std::min(n, (c + 1) * EXPAND_CHUNK); id++) {
+                    StateMoves& r = records[id];
+                    if (r.kind == OVERFLOWING) continue;
+                    if (r.kind > 0) r.a = (uint32_t)followingOffsets.dense(r.a);
+                    if (r.kind > 1) r.b = (uint32_t)followingOffsets.dense(r.b);
+                    moves += r.kind;
+                }
+                for (auto& m : overflow[c]) m.tgt = (uint32_t)followingOffsets.dense(m.tgt);
+                moves += overflow[c].size();
+            }
+            moveTotal += moves;
         });
 
         // every subset state's successor set per symbol
         size_t sets = setsOf.size(), parts = (sets + SUBSET_CHUNK - 1) / SUBSET_CHUNK;
         std::vector<LayerOutput> out(parts);
-        auto nextSets = std::make_unique<ShardedSets>(sets);
+        auto nextSets = std::make_unique<ShardedSets>(sets, setsOf.poolSize());
         workers.forRange(parts, 1, [&](size_t b, size_t e) {
             std::vector<uint64_t> keys;  // symbol << 32 | target, of every member's moves
             std::vector<int32_t> succ;
             std::vector<int32_t> members;  // the members of this run of sets, read back from disk
+            std::vector<int32_t> lpool;
+            std::vector<uint32_t> lat;
+            std::vector<uint64_t> lhash;
+            Buckets bk;
             size_t runFirst = 0, runEnd = 0;
-            uint64_t runBase = 0;
+            std::vector<uint32_t> runAt;  // where each set of the run starts in `members`
             auto setAt = [&](size_t d) -> std::span<const int32_t> {
-                return {members.data() + (setsOf.begin(d) - runBase), setsOf.length(d)};
+                return {members.data() + runAt[d - runFirst], (size_t)(runAt[d - runFirst + 1] - runAt[d - runFirst])};
             };
-            // members are scattered over the layer: fetch the records of the set two ahead and the moves of the
-            // next one while this one is gathered (a negative last element is the filter's state)
-            auto prefetchRefs = [&](size_t d) {
+            // members are scattered over the layer: fetch the records of a set a few ahead, and an overflowing
+            // state's moves when its set is next (a negative last element is the filter's state)
+            auto prefetchRecords = [&](size_t d) {
                 if (d >= runEnd) return;
-                for (int32_t id : setAt(d)) if (id >= 0) __builtin_prefetch(&refs[id]);
+                for (int32_t id : setAt(d)) if (id >= 0) __builtin_prefetch(&records[id]);
             };
-            auto prefetchMoves = [&](size_t d) {
+            auto prefetchOverflow = [&](size_t d) {
                 if (d >= runEnd) return;
                 for (int32_t id : setAt(d))
-                    if (id >= 0) __builtin_prefetch(moves[id / EXPAND_CHUNK].data() + refs[id].start);
+                    if (id >= 0 && records[id].kind == OVERFLOWING)
+                        __builtin_prefetch(overflow[id / EXPAND_CHUNK].data() + records[id].a);
             };
             for (size_t p = b; p < e; p++) {
                 LayerOutput& o = out[p];
                 runFirst = p * SUBSET_CHUNK;
                 runEnd = std::min(sets, (p + 1) * SUBSET_CHUNK);
-                runBase = setsOf.begin(runFirst);
                 setsOf.read(runFirst, runEnd, members);
-                prefetchRefs(runFirst);
-                prefetchRefs(runFirst + 1);
+                runAt.assign(1, 0);
+                setsOf.lengths(runFirst, runEnd, runAt);
+                lpool.clear(); lhash.clear(); lat.assign(1, 0);
+                for (size_t k = 0; k < RECORDS_AHEAD; k++) prefetchRecords(runFirst + k);
                 for (size_t d = runFirst; d < runEnd; d++) {
-                    prefetchRefs(d + 2);
-                    prefetchMoves(d + 1);
+                    prefetchRecords(d + RECORDS_AHEAD);
+                    prefetchOverflow(d + OVERFLOW_AHEAD);
                     bool acc = false;
                     keys.clear();
                     std::span<const int32_t> set = setAt(d);
@@ -1486,12 +1796,27 @@ void transduceLayered(const std::vector<Orientation>& oris, const LayeredDfa& in
                     int32_t state = 0;  // the filter's
                     if (filter) state = -set[--end] - 1;
                     for (size_t i = 0; i < end; i++) {
-                        const MoveRef ref = refs[set[i]];
-                        if (ref.accepting) acc = true;
-                        const Move* m = moves[set[i] / EXPAND_CHUNK].data() + ref.start;
-                        for (uint32_t x = 0; x < ref.count; x++) keys.push_back((uint64_t)m[x].sym << 32 | m[x].tgt);
+                        const StateMoves r = records[set[i]];
+                        if (r.accepting) acc = true;
+                        if (r.kind == OVERFLOWING) {
+                            const Move* m = overflow[set[i] / EXPAND_CHUNK].data() + r.a;
+                            for (uint32_t x = 0; x < r.b; x++) keys.push_back((uint64_t)m[x].sym << 32 | m[x].tgt);
+                            continue;
+                        }
+                        if (r.kind > 0) keys.push_back((uint64_t)r.symA << 32 | r.a);
+                        if (r.kind > 1) keys.push_back((uint64_t)r.symB << 32 | r.b);
                     }
-                    std::sort(keys.begin(), keys.end());
+                    if (keys.size() <= INSERTION_SORT_MAX) {
+                        uint64_t* kp = keys.data();
+                        for (size_t i = 1, nk = keys.size(); i < nk; i++) {
+                            uint64_t x = kp[i];
+                            size_t j = i;
+                            for (; j > 0 && kp[j - 1] > x; j--) kp[j] = kp[j - 1];
+                            kp[j] = x;
+                        }
+                    } else {
+                        std::sort(keys.begin(), keys.end());
+                    }
                     keys.erase(std::unique(keys.begin(), keys.end()), keys.end());
                     uint8_t degree = 0;
                     for (size_t g = 0; g < keys.size();) {
@@ -1506,22 +1831,26 @@ void transduceLayered(const std::vector<Orientation>& oris, const LayeredDfa& in
                             succ.push_back(-(next + 1));
                         }
                         o.sym.push_back((uint8_t)a);
-                        o.tgt.push_back(nextSets->intern(succ));
+                        o.tgt.push_back(0);
+                        lpool.insert(lpool.end(), succ.begin(), succ.end());
+                        lat.push_back((uint32_t)lpool.size());
+                        lhash.push_back(hashInts(succ.data(), succ.size()));
                         degree++;
                     }
                     o.acc.push_back(acc && (!filter || filter->acc[state]));
                     o.degree.push_back(degree);
                 }
+                nextSets->internBatch(lpool, lat, lhash, bk, (uint32_t)(p * 37), [&](uint32_t i, uint32_t id) { o.tgt[i] = id; });
             }
         });
-        std::vector<BigVector<Move>>().swap(moves);
-        BigVector<MoveRef>().swap(refs);
+        std::vector<std::vector<Move>>().swap(overflow);
+        RawVector<StateMoves>().swap(records);
         const auto tWrite = clock();
         if (stats) {
             uint64_t pool = setsOf.poolSize(), edges = 0;
             for (const auto& part : out) edges += part.sym.size();
             // bytes of this layer's main structures: states, moves, produced states, sets, raw output
-            const uint64_t bytes = n * (sizeof(NState) + sizeof(MoveRef)) + moveTotal * sizeof(Move) + nstates.size() * sizeof(NState) +
+            const uint64_t bytes = n * (sizeof(NState) + sizeof(StateMoves)) + nstates.size() * sizeof(NState) +
                                    pool * 4 + sets * 8 + edges * 5 + sets * 2;
             if (bytes > worst.bytes) worst = {bytes, n, moveTotal, nstates.size(), sets, pool, edges, layerIndex};
             allMoves += moveTotal;
@@ -1533,14 +1862,25 @@ void transduceLayered(const std::vector<Orientation>& oris, const LayeredDfa& in
         {
             SegmentedSets produced = nextSets->finish();
             nextSets.reset();
-            setsOf.store(produced);  // this layer's sets are all read: the next layer's replace them on disk
+            setsOf.drop();  // this layer's sets are all read
+            numberTargets(out, produced.offsets, workers);
+            writer.start([parts = std::move(out), &sink]() mutable { writeParts(parts, sink); });
+            // give up, in this order until the next expansion fits: writing meanwhile, the sets in memory, the states
+            const uint64_t need = nstates.size() * EXPAND_BYTES_PER_STATE;
+            bool roomy = fits(need);
+            if (!roomy) {
+                writer.wait();
+                roomy = fits(need);
+            }
+            setsOf.store(produced, roomy);
+            if (!roomy && !fits(need)) nstates.spill();
         }
-        writeLayer(out, setsOf.shardOffsets(), sink, workers);
         if (stats) writeSeconds += seconds(tWrite, clock());
         layerIndex++;
         workers.progress("build", inputDepth, in.depth() - 1);
         if (last) break;
     }
+    writer.wait();
     if (stats)
         std::cerr << "    stats: largest layer " << worst.layer << " ~" << worst.bytes / (1 << 20) << " MB (states "
                   << worst.states << ", moves " << worst.moves << ", produced " << worst.distinct << ", sets "
@@ -1581,31 +1921,65 @@ LayeredDfa minimizeFromDisk(DiskSink& sink, const std::string& raw, std::string 
         std::remove(raw.c_str());
         return LayeredDfa::emptyLanguage(std::move(file));
     }
-    size_t L = sink.layerPos.size();
+    size_t L = sink.layers.size();
     const std::string name = file;
     LayeredDfa out(std::move(file));
-    std::vector<int32_t> clsNext;
-    std::vector<uint8_t> acc, sym, minAcc, minSym;
-    std::vector<uint32_t> off, minOff;
-    std::vector<int32_t> tgt, minTgt;
+    RawVector<int32_t> clsNext;
+    // a raw layer is read while the one after it is minimized, and a minimized one written while the one before it
+    // is, as far as memory allows
+    Layer raws[2], mins[2];
+    auto readRaw = [&](size_t d, Layer& l) {
+        const auto [pos, n, e] = sink.layers[d];
+        if (FSEEK(sink.f, pos, SEEK_SET) != 0) fail("scratch file seek failed");
+        refit(l.acc, n);
+        refit(l.off, n + 1);
+        refit(l.sym, e);
+        refit(l.tgt, e);
+        readAll(sink.f, l.acc.data(), n, "scratch");
+        readAll(sink.f, l.off.data(), 4 * (n + 1), "scratch");
+        readAll(sink.f, l.sym.data(), e, "scratch");
+        readAll(sink.f, l.tgt.data(), 4 * e, "scratch");
+    };
+    auto layerBytes = [](uint64_t n, uint64_t e) { return 5 * (n + e); };
+    size_t held = SIZE_MAX;  // the layer raws[d & 1] holds, or is being read into
+    Background writer, reader;
     size_t lastClasses = 0;  // sizes the next layer's tables: neighbouring layers have similar class counts
     for (size_t d = L; d-- > 0;) {
-        if (FSEEK(sink.f, sink.layerPos[d], SEEK_SET) != 0) fail("scratch file seek failed");
-        uint64_t n = readValue<uint64_t>(sink.f, "scratch"), e = readValue<uint64_t>(sink.f, "scratch");
-        acc.resize(n); off.resize(n + 1); sym.resize(e); tgt.resize(e);
-        readAll(sink.f, acc.data(), n, "scratch");
-        readAll(sink.f, off.data(), 4 * (n + 1), "scratch");
-        readAll(sink.f, sym.data(), e, "scratch");
-        readAll(sink.f, tgt.data(), 4 * e, "scratch");
+        Layer& rawLayer = raws[d & 1];
+        reader.wait();
+        if (held != d) {
+            raws[(d + 1) & 1] = Layer();  // nothing was read ahead: only one raw layer is held
+            readRaw(d, rawLayer);
+        }
+        const uint64_t n = sink.layers[d].states, e = sink.layers[d].edges;
+        auto& acc = rawLayer.acc;
+        auto& off = rawLayer.off;
+        auto& sym = rawLayer.sym;
+        auto& tgt = rawLayer.tgt;
+        Layer& minLayer = mins[d & 1];
+        auto& minAcc = minLayer.acc;
+        auto& minOff = minLayer.off;
+        auto& minSym = minLayer.sym;
+        auto& minTgt = minLayer.tgt;
+        // this layer's classes and tables still have to fit beside the layer read ahead
+        constexpr uint64_t MINIMIZE_BYTES_PER_STATE = 24;
+        if (d > 0 && fits(layerBytes(sink.layers[d - 1].states, sink.layers[d - 1].edges) + layerBytes(n, e) +
+                          n * MINIMIZE_BYTES_PER_STATE)) {
+            held = d - 1;
+            reader.start([&, d] { readRaw(d - 1, raws[(d - 1) & 1]); });
+        } else {
+            raws[(d + 1) & 1] = Layer();  // the previous layer's buffers
+        }
         // every target as a class of the next layer, or -1 where it leads nowhere: looked up once
         workers.forRange(e, MINIMIZE_CHUNK, [&](size_t b, size_t end) {
             const int32_t known = (int32_t)clsNext.size();
             for (size_t x = b; x < end; x++) tgt[x] = tgt[x] < known ? clsNext[tgt[x]] : -1;
         });
+        RawVector<int32_t>().swap(clsNext);
         // states with the same acceptance and the same edges into the next layer's classes are one class;
         // classes are found in sharded tables (in parallel), then numbered densely shard by shard
-        struct ClassShard {
-            std::mutex m;
+        struct alignas(128) ClassShard {
+            ShardLock m;
             ShardTable table;
             BigVector<int32_t> rep;
         };
@@ -1616,39 +1990,50 @@ LayeredDfa minimizeFromDisk(DiskSink& sink, const std::string& raw, std::string 
             for (uint32_t x = off[v]; x < off[v + 1]; x++) if (tgt[x] >= 0) h = mixEdge(h, sym[x], tgt[x]);
             return h;
         };
-        std::vector<int32_t> cls(n, -1);
-        std::vector<uint32_t> sparse(n);
+        RawVector<int32_t> cls(n);  // the sparse class of each useful state, then its dense one; -1 for the rest
         workers.forRange(n, MINIMIZE_CHUNK, [&](size_t b, size_t end) {
+            std::vector<uint64_t> hs; std::vector<uint32_t> vs; Buckets bk;
             for (uint64_t v = b; v < end; v++) {
                 bool useful = acc[v];
                 for (uint32_t x = off[v]; x < off[v + 1] && !useful; x++) useful = tgt[x] >= 0;
-                if (!useful) continue;
-                const uint64_t h = classHash(v);
-                uint32_t k = shardOf(h);
-                ClassShard& sh = (*shards)[k];
-                auto sameAs = [&](int32_t c) {
-                    int32_t r = sh.rep[c];
-                    if (acc[r] != acc[v]) return false;
-                    uint32_t a = off[r], ae = off[r + 1], bb = off[v], be = off[v + 1];
-                    while (true) {
-                        while (a < ae && tgt[a] < 0) a++;
-                        while (bb < be && tgt[bb] < 0) bb++;
-                        if (a == ae || bb == be) return a == ae && bb == be;
-                        if (sym[a] != sym[bb] || tgt[a] != tgt[bb]) return false;
-                        a++;
-                        bb++;
-                    }
-                };
-                std::lock_guard<std::mutex> lock(sh.m);
-                int32_t local = sh.table.findOrInsert(h, sameAs, [&]() {
-                    if (sh.rep.size() >= SHARD_LIMIT) fail("too many states in one layer for 32-bit ids");
-                    makeRoom(sh.rep, 1);
-                    sh.rep.push_back((int32_t)v);
-                    return (int32_t)sh.rep.size() - 1;
-                }, [&](int32_t c) { return classHash((uint64_t)sh.rep[c]); });
-                sparse[v] = (uint32_t)local << SHARD_BITS | k;
-                cls[v] = 0;  // useful; numbered below
+                if (!useful) {
+                    cls[v] = -1;
+                    continue;
+                }
+                hs.push_back(classHash(v));
+                vs.push_back((uint32_t)v);
             }
+            bk.build(hs);
+            bk.each((uint32_t)(b / MINIMIZE_CHUNK * 37), [&](uint32_t k) -> ShardLock& { return (*shards)[k].m; }, [&](uint32_t k, const uint32_t* idx, uint32_t cnt) {
+                ClassShard& sh = (*shards)[k];
+                for (uint32_t i = 0; i < cnt; i++) sh.table.prefetchSlot(hs[idx[i]]);
+                for (uint32_t i = 0; i < cnt; i++) if (int32_t id = sh.table.peek(hs[idx[i]]); id >= 0) __builtin_prefetch(&sh.rep[id]);
+                for (uint32_t i = 0; i < cnt; i++) if (int32_t id = sh.table.peek(hs[idx[i]]); id >= 0) { __builtin_prefetch(&off[sh.rep[id]]); __builtin_prefetch(&acc[sh.rep[id]]); }
+                for (uint32_t i = 0; i < cnt; i++) if (int32_t id = sh.table.peek(hs[idx[i]]); id >= 0) { __builtin_prefetch(&tgt[0] + off[sh.rep[id]]); __builtin_prefetch(&sym[0] + off[sh.rep[id]]); }
+                for (uint32_t i = 0; i < cnt; i++) {
+                    const uint32_t v = vs[idx[i]];
+                    auto sameAs = [&](int32_t c) {
+                        int32_t r = sh.rep[c];
+                        if (acc[r] != acc[v]) return false;
+                        uint32_t a = off[r], ae = off[r + 1], bb = off[v], be = off[v + 1];
+                        while (true) {
+                            while (a < ae && tgt[a] < 0) a++;
+                            while (bb < be && tgt[bb] < 0) bb++;
+                            if (a == ae || bb == be) return a == ae && bb == be;
+                            if (sym[a] != sym[bb] || tgt[a] != tgt[bb]) return false;
+                            a++;
+                            bb++;
+                        }
+                    };
+                    int32_t local = sh.table.findOrInsert(hs[idx[i]], sameAs, [&]() {
+                        if (sh.rep.size() >= SHARD_LIMIT) fail("too many states in one layer for 32-bit ids");
+                        makeRoom(sh.rep, 1);
+                        sh.rep.push_back((int32_t)v);
+                        return (int32_t)sh.rep.size() - 1;
+                    }, [&](int32_t c) { return classHash((uint64_t)sh.rep[c]); });
+                    cls[v] = (int32_t)((uint32_t)local << SHARD_BITS | k);
+                }
+            });
         });
         ShardOffsets ids;
         for (uint32_t k = 0; k < SHARDS; k++) ids.start[k + 1] = ids.start[k] + (*shards)[k].rep.size();
@@ -1657,14 +2042,14 @@ LayeredDfa minimizeFromDisk(DiskSink& sink, const std::string& raw, std::string 
         for (uint32_t k = 0; k < SHARDS; k++) rep.segment[k] = std::move((*shards)[k].rep);
         shards.reset();
         workers.forRange(n, MINIMIZE_CHUNK, [&](size_t b, size_t end) {
-            for (size_t v = b; v < end; v++) if (cls[v] >= 0) cls[v] = ids.dense(sparse[v]);
+            for (size_t v = b; v < end; v++) if (cls[v] != -1) cls[v] = ids.dense((uint32_t)cls[v]);
         });
-        std::vector<uint32_t>().swap(sparse);
         // exact sizes first (edge counts per class, then their prefix sums), so the layer is filled in place
         size_t classes = rep.size();
         lastClasses = classes;
-        minAcc.resize(classes);
-        minOff.assign(classes + 1, 0);
+        refit(minAcc, classes);
+        refit(minOff, classes + 1);
+        minOff[0] = 0;
         workers.forRange(classes, MINIMIZE_CHUNK, [&](size_t b, size_t end) {
             for (size_t c = b; c < end; c++) {
                 int32_t r = rep[c];
@@ -1675,8 +2060,8 @@ LayeredDfa minimizeFromDisk(DiskSink& sink, const std::string& raw, std::string 
             }
         });
         for (size_t c = 0; c < classes; c++) minOff[c + 1] += minOff[c];
-        minSym.resize(minOff[classes]);
-        minTgt.resize(minOff[classes]);
+        refit(minSym, minOff[classes]);
+        refit(minTgt, minOff[classes]);
         workers.forRange(classes, MINIMIZE_CHUNK, [&](size_t b, size_t end) {
             for (size_t c = b; c < end; c++) {
                 int32_t r = rep[c];
@@ -1688,10 +2073,16 @@ LayeredDfa minimizeFromDisk(DiskSink& sink, const std::string& raw, std::string 
                 }
             }
         });
-        out.put(d, minAcc.data(), minOff.data(), minSym.data(), minTgt.data(), classes);
+        writer.start([&out, &minLayer, d] { out.put(d, minLayer); });
+        if (!fits(layerBytes(n, e))) {
+            writer.wait();
+            minLayer = Layer();
+        }
         clsNext.swap(cls);
         workers.progress("minimize", L - d, L);
     }
+    writer.wait();
+    reader.wait();
     fclose(sink.f);
     std::remove(raw.c_str());
     if (clsNext.empty() || clsNext[0] < 0) {
@@ -1788,7 +2179,9 @@ struct RowSummary {
     std::pair<uint64_t, uint64_t> hash;
 };
 
-// One pass over the row's layers for all three, so a row is read from disk once instead of three times.
+// One pass over the row's layers for all three, so a row is read from disk once instead of three times. The hash is
+// a chain over the canonical order and cannot be split, but reading the next layer and counting the words can
+// happen meanwhile on two more threads.
 RowSummary summarize(const LayeredDfa& d, int W) {
     RowSummary s;
     uint64_t h1 = 0x243F6A8885A308D3ULL, h2 = 0x13198A2E03707344ULL;
@@ -1799,10 +2192,10 @@ RowSummary summarize(const LayeredDfa& d, int W) {
         h2 ^= h2 >> 31;
         h2 *= 0xD6E8FEB86659FD93ULL;
     };
-    Layer layer;
+    Layer layer, following;
     d.get(0, layer);
-    std::vector<int32_t> order, nextOrder, num;
-    std::vector<double> ways, next;
+    RawVector<int32_t> order, nextOrder, num;
+    RawVector<double> ways, next;
     int32_t flat = -1;  // the state the all-zero prefix leads to, or -1
     if (layer.size() > 0) {
         order.push_back(d.start);
@@ -1810,13 +2203,56 @@ RowSummary summarize(const LayeredDfa& d, int W) {
         ways[d.start] = 1;
         flat = d.start;
     }
+    // the words of each length that lead to each state of the next layer
+    auto count = [&](int len) {
+        if (len == W) {
+            for (size_t v = 0; v < layer.size(); v++) if (layer.acc[v]) s.words += ways[v];
+            s.flat = flat >= 0 && layer.acc[flat];
+            return;
+        }
+        next.assign(d.statesAt(len + 1), 0);
+        for (size_t v = 0; v < layer.size(); v++)
+            if (ways[v] != 0)
+                for (uint32_t e = layer.off[v]; e < layer.off[v + 1]; e++) next[layer.tgt[e]] += ways[v];
+        ways.swap(next);
+        if (flat >= 0) {
+            int32_t to = -1;
+            for (uint32_t e = layer.off[flat]; e < layer.off[flat + 1]; e++) if (layer.sym[e] == 0) to = layer.tgt[e];
+            flat = to;
+        }
+    };
     uint64_t base = 0;
     for (int len = 0; !order.empty(); len++) {
-        // the canonical encoding of this layer (as in CanonicalWalker::next)
+        auto readNext = [&] { d.get(len + 1, following); };
+        const bool threaded = layer.size() >= SUMMARY_THREAD_STATES;
+        std::thread reader, counter;
+        if (threaded) {
+            reader = std::thread(readNext);
+            counter = std::thread([&] { count(len); });
+        }
+        // the canonical encoding of this layer (as in CanonicalWalker::next); its states are visited in no useful
+        // order, so each one's records are fetched a few states ahead
         const uint64_t nextBase = base + order.size();
         num.assign(d.statesAt(len + 1), -1);
         nextOrder.clear();
-        for (int32_t v : order) {
+        const size_t n = order.size();
+        for (size_t i = 0; i < n; i++) {
+            if (i + 24 < n) {
+                const int32_t ahead = order[i + 24];
+                __builtin_prefetch(&layer.off[ahead]);
+                __builtin_prefetch(&layer.acc[ahead]);
+            }
+            if (i + 16 < n) {
+                const uint32_t e = layer.off[order[i + 16]];
+                __builtin_prefetch(layer.tgt.data() + e);
+                __builtin_prefetch(layer.sym.data() + e);
+            }
+            if (i + 8 < n) {
+                const int32_t ahead = order[i + 8];
+                for (uint32_t e = layer.off[ahead]; e < layer.off[ahead + 1]; e++)
+                    __builtin_prefetch(&num[layer.tgt[e]], 1);
+            }
+            const int32_t v = order[i];
             mix(layer.acc[v] ? 0xAULL : 0xBULL);
             for (uint32_t e = layer.off[v]; e < layer.off[v + 1]; e++) {
                 int32_t t = layer.tgt[e];
@@ -1828,24 +2264,16 @@ RowSummary summarize(const LayeredDfa& d, int W) {
             }
             mix(0xFFFFULL);
         }
-        if (len == W) {
-            for (size_t v = 0; v < layer.size(); v++) if (layer.acc[v]) s.words += ways[v];
-            s.flat = flat >= 0 && layer.acc[flat];
+        if (threaded) {
+            counter.join();
+            reader.join();
         } else {
-            next.assign(d.statesAt(len + 1), 0);
-            for (size_t v = 0; v < layer.size(); v++)
-                if (ways[v] != 0)
-                    for (uint32_t e = layer.off[v]; e < layer.off[v + 1]; e++) next[layer.tgt[e]] += ways[v];
-            ways.swap(next);
-            if (flat >= 0) {
-                int32_t to = -1;
-                for (uint32_t e = layer.off[flat]; e < layer.off[flat + 1]; e++) if (layer.sym[e] == 0) to = layer.tgt[e];
-                flat = to;
-            }
+            count(len);
+            readNext();
         }
         order.swap(nextOrder);
         base = nextBase;
-        d.get(len + 1, layer);
+        std::swap(layer, following);
     }
     s.hash = {h1, h2};
     return s;
@@ -2412,13 +2840,15 @@ struct Options {
 const char* USAGE =
     "usage: exact_width --width W --cells \"x,y x,y ...\" --scratch FILE [--checkpoint FILE] [--start-row R]\n"
     "                   [--dump DIR] [--lookahead K] [--threads N] [--small-rows N] [--progress]\n"
-    "                   [--parent-pid PID]\n"
+    "                   [--parent-pid PID] [--memory-mb MB]\n"
     "Decides exactly whether the piece's width-W half-strip dies, tiles a rectangle or fills forever.\n"
     "With --checkpoint, resumes from FILE if it exists and rewrites it after every row. The scratch file\n"
     "holds one raw row. --dump writes every row's minimal automaton to DIR/row<r>.dfa. --lookahead K keeps only\n"
     "frontiers that can fill K more rows (same verdicts; the state counts are of the kept sets). --threads N\n"
     "spreads each row's work over N threads (same verdicts and state counts). --progress prints\n"
     "'progress PHASE DONE TOTAL' lines (PHASE build, minimize or prune; columns of the row) at most once a second.\n"
+    "--memory-mb keeps more in memory, as long as the process stays below MB (faster, same results); without it as\n"
+    "much as possible waits on disk. "
     "Rows of at most --small-rows states (default 32768) are kept, so a later row equal to one is confirmed at\n"
     "once; a row whose hash matches a larger earlier row is confirmed by stepping one more period and comparing\n"
     "the two later rows exactly.\n";
@@ -2465,6 +2895,11 @@ Options parseOptions(int argc, char** argv) {
         else if (a == "--dump") o.dumpDir = v;
         else if (a == "--lookahead") o.lookahead = parseInt(v, "--lookahead");
         else if (a == "--threads") o.threads = parseInt(v, "--threads");
+        else if (a == "--memory-mb") {
+            const int n = parseInt(v, "--memory-mb");
+            if (n < 0) fail("--memory-mb must be 0 or more");
+            memoryBudget = (uint64_t)n << 20;
+        }
         else if (a == "--parent-pid") o.parentPid = parseInt(v, "--parent-pid");
         else if (a == "--small-rows") {
             const int n = parseInt(v, "--small-rows");
@@ -2635,7 +3070,9 @@ int run(int argc, char** argv) {
         if (const WindowFilter* f = look.onlineFilter(d, W, workers)) {
             bool uncovered = false;
             LayeredDfa k = advanceRow(oris, d, files, workers, f, &uncovered);
+            const auto tSummary = std::chrono::steady_clock::now();
             RowSummary summary = uncovered ? RowSummary{} : summarize(k, W);
+            std::cerr << "    seconds: summary " << std::chrono::duration<double>(std::chrono::steady_clock::now() - tSummary).count() << "\n";
             if (!uncovered && summary.words > 0) {
                 known = summary;
                 d.reset();

@@ -157,9 +157,12 @@ class ExactProcess:
         messages: queue.Queue,
         keep_checkpoint: bool,
         threads: int = 1,
+        memory_mb: int = 0,
     ) -> None:
         if threads < 1:
             raise ValueError(f"an exact run needs at least 1 thread, got {threads}")
+        if memory_mb < 0:
+            raise ValueError(f"the memory budget cannot be negative, got {memory_mb}")
         files.directory.mkdir(parents=True, exist_ok=True)
         command = [
             str(exact_binary()),
@@ -177,6 +180,8 @@ class ExactProcess:
             ),  # a resumed run keeps its checkpoint's lookahead instead
             "--threads",
             str(threads),
+            "--memory-mb",
+            str(memory_mb),  # 0: hold as little as possible
             "--progress",
             # the program exits by itself if the app is force-quit or crashes, instead of holding its
             # scratch row and RAM forever
