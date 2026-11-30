@@ -127,13 +127,17 @@ def test_stop_keeps_the_size_and_give_up_releases_it(live_server, controller):
 
 
 def test_results_survive_a_server_outage(
-    sib_config, make_live_server, tmp_path, submit_key
+    sib_config, make_live_server, tmp_path, submit_key, monkeypatch
 ):
-    server = make_live_server(sib_config)
+    # a job that surely outlasts the outage: small sizes settle in under the 1 s status interval on fast
+    # runners, so no status ever showed a running stage; this one times out after its 4 s stage
+    monkeypatch.setattr(memory_guard, "available_ram_mb", lambda: 64 * 1024)
+    slow = {"piece": GUN, "stages": (Stage(0, False, 4.0),)}
+    server = make_live_server(sib_config, **slow)
     recorder = Recorder()
     c = Controller(tmp_path, submit_key, recorder)
     c.launch()
-    c.start(settings(server.url))
+    c.start(settings(server.url), requested=(140, 150))
     wait_for(
         lambda: recorder.last_status() and recorder.last_status().stage_index >= 0, 60
     )
@@ -142,7 +146,7 @@ def test_results_survive_a_server_outage(
     c.stop()
     c.shutdown()
     assert recorder.has("Result kept locally")
-    revived = make_live_server(sib_config)  # same database, new port
+    revived = make_live_server(sib_config, **slow)  # same database, new port
     recorder2 = Recorder()
     c2 = Controller(tmp_path, submit_key, recorder2)
     c2.launch()
