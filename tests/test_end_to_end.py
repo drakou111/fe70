@@ -184,7 +184,10 @@ def test_memory_guard_kills_the_solver():
     )
     runner.kill()
     assert killed_by_watchdog or killed_by_os
-    assert runner.peak_mb < 300
+    # Windows enforces the cap in the OS; elsewhere the watchdog polls, so a fast-growing solver can pass it by
+    # a little before the next reading (305 MB seen on macOS). Unguarded, this job would take about 5 GB.
+    limit_mb = 300 if sys.platform == "win32" else 450
+    assert runner.peak_mb < limit_mb
 
 
 def test_pause_and_resume_work_between_sizes(live_server, controller):
