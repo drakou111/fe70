@@ -3,8 +3,11 @@ a watchdog that kills the solver near the cap or when the whole system runs low,
 Object that makes the OS refuse any allocation beyond the cap."""
 
 import ctypes
+import errno
+import logging
 import sys
 from dataclasses import dataclass
+from functools import cache
 
 import psutil
 
@@ -12,6 +15,9 @@ WATCHDOG_FRACTION = 0.92
 SOLVER_SOFT_FRACTION = 0.75
 SYSTEM_FLOOR_MB = 700
 MB = 1024 * 1024
+RUSAGE_INFO_V0 = 0  # <sys/resource.h> on macOS
+
+log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -26,11 +32,69 @@ def possible_memory_mb() -> int:
     return int((psutil.virtual_memory().total + psutil.swap_memory().total) // MB)
 
 
+class RusageInfoV0(ctypes.Structure):
+    """macOS's struct rusage_info_v0."""
+
+    _fields_ = [
+        ("ri_uuid", ctypes.c_uint8 * 16),
+        *(
+            (name, ctypes.c_uint64)
+            for name in (
+                "ri_user_time",
+                "ri_system_time",
+                "ri_pkg_idle_wkups",
+                "ri_interrupt_wkups",
+                "ri_pageins",
+                "ri_wired_size",
+                "ri_resident_size",
+                "ri_phys_footprint",
+                "ri_proc_start_abstime",
+                "ri_proc_exit_abstime",
+            )
+        ),
+    ]
+
+
+@cache
+def _proc_pid_rusage():
+    function = ctypes.CDLL("/usr/lib/libproc.dylib", use_errno=True).proc_pid_rusage
+    function.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_void_p]
+    function.restype = ctypes.c_int
+    return function
+
+
+@cache  # once per errno: the watchdog asks several times a second
+def _warn_no_footprint(error: int) -> None:
+    log.warning(
+        "cannot read the solver's memory footprint (errno %d); using resident memory, which misses "
+        "compressed pages",
+        error,
+    )
+
+
+def phys_footprint_bytes(pid: int) -> int | None:
+    """macOS: what Activity Monitor shows as Memory, compressed and swapped-out pages included. Needs no
+    privileges for the user's own processes, unlike psutil's USS (task_for_pid). None if unreadable."""
+    info = RusageInfoV0()
+    if _proc_pid_rusage()(pid, RUSAGE_INFO_V0, ctypes.byref(info)) != 0:
+        error = ctypes.get_errno()
+        if error != errno.ESRCH:  # an exited process is no surprise
+            _warn_no_footprint(error)
+        return None
+    return int(info.ri_phys_footprint)
+
+
 def process_memory_mb(process: psutil.Process) -> int | None:
-    """Private (committed) memory on Windows, resident memory elsewhere; None when the reading is
-    impossible (seen on a volunteer's Windows machine: 117449263 MB)."""
-    info = process.memory_info()
+    """Private (committed) memory on Windows, physical footprint on macOS (resident memory misses
+    compressed pages), resident memory elsewhere; None when the reading is impossible (seen on a
+    volunteer's Windows machine: 117449263 MB)."""
+    if sys.platform == "darwin":
+        # not held to RAM plus swap: compressed pages count at full size, so it can really be larger
+        footprint = phys_footprint_bytes(process.pid)
+        if footprint:
+            return footprint // MB
     limit = possible_memory_mb()
+    info = process.memory_info()
     for used in (getattr(info, "private", 0), info.rss):
         if used and used // MB <= limit:
             return int(used // MB)

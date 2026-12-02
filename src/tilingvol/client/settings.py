@@ -5,8 +5,10 @@ choice for what to search, this computer's sensible share for RAM and threads). 
 into Settings, the concrete values the searches run with."""
 
 import json
+import logging
 import os
 import threading
+import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
@@ -20,6 +22,8 @@ from tilingvol.shared.protocol import (
     SEARCHES,
     parse_custom_stages,
 )
+
+log = logging.getLogger(__name__)
 
 DEV_SERVER_URL = "http://127.0.0.1:8000"
 
@@ -58,7 +62,10 @@ def app_dir() -> Path:
         path = Path.home() / ".fe70"
         legacy = Path.home() / ".tiling-volunteer"  # the folder used by version 0.2
         if legacy.is_dir() and not path.exists():
-            legacy.rename(path)
+            try:
+                legacy.rename(path)
+            except OSError:
+                pass  # read-only home or a race with another instance: use the new folder anyway
     path.mkdir(parents=True, exist_ok=True)
     return path
 
@@ -142,9 +149,15 @@ class Settings:
             raise ValueError(
                 "exact decisions run one at a time (each can take all the RAM it is allowed); set Parallel searches to 1"
             )
-        folder = self.exact_folder.strip()
+        folder = (
+            str(Path(self.exact_folder.strip()).expanduser())
+            if self.exact_folder.strip()
+            else ""
+        )
         if folder and not Path(folder).is_absolute():
-            raise ValueError("the exact folder must be a full path, like D:\fe70-exact")
+            raise ValueError(
+                f"the exact folder must be a full path, like {Path.home() / 'fe70-exact'}"
+            )
         return replace(
             self,
             name=validate_name(self.name),
@@ -304,7 +317,11 @@ class SettingsStore:
     def load(self) -> Form:
         if not self.path.exists():
             return Form()
-        return form_from_saved(json.loads(self.path.read_text(encoding="utf-8")))
+        try:
+            return form_from_saved(json.loads(self.path.read_text(encoding="utf-8")))
+        except (OSError, ValueError, TypeError, AttributeError):
+            # a damaged settings file must not keep the window from opening
+            return Form()
 
     def save(self, form: Form) -> None:
         data = asdict(form)
@@ -316,7 +333,8 @@ class SettingsStore:
 
 
 class PendingResults:
-    """Finished results are written here before sending, so a server outage never loses one."""
+    """Finished results are written here before sending, so a server outage never loses one. A damaged file
+    is renamed, never overwritten: it may hold results worth days of compute."""
 
     def __init__(self, directory: Path) -> None:
         self.path = directory / "pending_results.json"
@@ -324,17 +342,49 @@ class PendingResults:
 
     def load(self) -> list[dict]:
         with self.lock:
-            if not self.path.exists():
+            try:
+                return self._read()
+            except OSError:
+                # may pass (permissions, a disk that went away): leave the file where it is for now
+                log.exception("cannot read %s", self.path)
                 return []
-            return json.loads(self.path.read_text(encoding="utf-8"))
 
     def add(self, submission: dict) -> None:
         with self.lock:
-            self._save(self.load() + [submission])
+            self._save(self._read_to_change() + [submission])
 
     def remove(self, salt: str) -> None:
         with self.lock:
-            self._save([s for s in self.load() if s["salt"] != salt])
+            self._save([s for s in self._read_to_change() if s["salt"] != salt])
+
+    def _read(self) -> list[dict]:
+        if not self.path.exists():
+            return []
+        try:
+            items = json.loads(self.path.read_text(encoding="utf-8"))
+        except ValueError:
+            items = None
+        if not isinstance(items, list):
+            self._set_aside()
+            return []
+        good = [item for item in items if isinstance(item, dict) and "salt" in item]
+        if len(good) < len(items):
+            self._set_aside()
+            self._save(good)
+        return good
+
+    def _read_to_change(self) -> list[dict]:
+        """Saving replaces the file, so one that cannot be read is moved out of the way first."""
+        try:
+            return self._read()
+        except OSError:
+            self._set_aside()
+            return []
+
+    def _set_aside(self) -> None:
+        target = self.path.with_name(f"{self.path.name}.damaged-{time.time_ns()}")
+        os.replace(self.path, target)
+        log.error("%s could not be read; kept as %s", self.path.name, target.name)
 
     def _save(self, items: list[dict]) -> None:
         atomic_write_text(self.path, json.dumps(items))

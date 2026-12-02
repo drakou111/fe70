@@ -198,6 +198,7 @@ class SolverRunner:
                 self._queue,
                 self.keep_checkpoint,
                 self.exact_threads,
+                memory_guard.solver_soft_limit_mb(self.cap_mb),
             )
             self._watch_process()
             return
@@ -251,13 +252,19 @@ class SolverRunner:
     def suspend(self) -> None:
         with self.lock:
             if self.alive():
-                self._handle.suspend()
+                try:
+                    self._handle.suspend()
+                except psutil.Error:
+                    pass  # it exited between the check and the signal
             self.clock.pause()
 
     def resume(self) -> None:
         with self.lock:
             if self.alive():
-                self._handle.resume()
+                try:
+                    self._handle.resume()
+                except psutil.Error:
+                    pass
             self.clock.resume()
 
     def guard(self) -> None:
@@ -1079,7 +1086,10 @@ class Controller:
             with self._runner_lock:
                 runner = self._runner
             if runner is not None:
-                runner.guard()
+                try:
+                    runner.guard()
+                except Exception:
+                    log.exception("the memory/time watchdog could not check the solver")
             time.sleep(WATCHDOG_S)
 
     def _log(self, message: str) -> None:
